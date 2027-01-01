@@ -5,6 +5,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QUuid>
 #include <algorithm>
 #include <set>
 
@@ -37,6 +38,7 @@ static std::unique_ptr<TreeNode> nodeFromJson(const QJsonObject &o)
 	n->color = o["color"].toString();
 	if (t == QLatin1String("folder")) {
 		n->type = TreeNode::Folder;
+		n->folderId = QStringLiteral("folder:") + QUuid::createUuid().toString();
 		n->name = o["name"].toString();
 		n->expanded = o["expanded"].toBool(true);
 		for (const auto v : o["children"].toArray())
@@ -106,6 +108,7 @@ bool TreeStore::insertFolder(const QString &canvas, const NodePath &parent, int 
 		return false;
 	auto n = std::make_unique<TreeNode>();
 	n->type = TreeNode::Folder;
+	n->folderId = QStringLiteral("folder:") + QUuid::createUuid().toString();
 	n->name = name;
 	const int i = std::clamp(index, 0, (int)p->children.size());
 	p->children.insert(p->children.begin() + i, std::move(n));

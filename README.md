@@ -153,7 +153,12 @@ Real-time benchmark (not part of ctest): renders the dock against the fake OBS s
 cmake --build build_tests --target bench_dock
 ./build_tests/bench_dock
 BENCH_NO_MRU=1 ./build_tests/bench_dock
+./build_tests/bench_dock --rename 600 8
+./build_tests/bench_dock --rename 600 599 --trace
+SA_STRESS=1 ./build_tests/test_dock_ui
 ```
+
+`--rename` takes the scene count and a zero-based scene index. It averages 37 updates after three warmups, in microseconds from notification through Qt event processing. Use `--trace` separately to count row insertions, removals and data changes including warmups. The default `rebuild` measures repeated synchronization with unchanged data. Setting `SA_STRESS` runs 1,000 steps for each of 100 seeds and checks each step against the full projection.
 
 ## Design notes
 

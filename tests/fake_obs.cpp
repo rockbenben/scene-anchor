@@ -393,7 +393,7 @@ void ObsBridge::renameScene(const QString &uuid, const QString &newName)
 		return;
 	g_scenes[i].name = newName.trimmed();
 	g_log << QString("rename %1 → %2").arg(uuid, newName);
-	emit needsRebuild();
+	emit sceneRenamed(uuid);
 }
 void ObsBridge::removeSceneWithUndo(const QString &uuid)
 {

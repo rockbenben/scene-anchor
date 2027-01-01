@@ -65,6 +65,7 @@ public:
 	bool inOp = false; // 自发操作时挡事件重建
 signals:
 	void needsRebuild();
+	void sceneRenamed(const QString &uuid);
 	void sceneStateChanged();    // program/preview 变化 → 高亮+MRU
 	void focusSearchRequested(); // 热键触发，已跨线程排队到 UI 线程
 private:

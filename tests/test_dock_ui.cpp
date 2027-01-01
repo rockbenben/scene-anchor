@@ -16,12 +16,14 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QModelIndex>
+#include <QRandomGenerator>
 #include <QSortFilterProxyModel>
 #include <QStandardItemModel>
 #include <QStyleHints>
 #include <QThread>
 #include <QToolButton>
 #include <QTreeView>
+#include <algorithm>
 #include <cstdio>
 #include <obs-module.h>
 
@@ -52,6 +54,83 @@ static QModelIndex findRow(QTreeView *view, const QString &name)
 		if (i.data(Qt::DisplayRole).toString() == name)
 			return i;
 	return {};
+}
+
+// 对每一步用完整投影校对 Qt 模型，覆盖重排、跨父级移动、解散、快照恢复和未归类区。
+static bool matchesProjection(QStandardItem *parent, const std::vector<RowPlan> &plan, size_t &pos, int depth)
+{
+	for (int i = 0; i < parent->rowCount(); ++i) {
+		if (pos >= plan.size())
+			return false;
+		const auto &r = plan[pos++];
+		auto *item = parent->child(i);
+		QVariantList path;
+		for (int part : r.path)
+			path << part;
+		if (r.depth != depth || item->text() != r.name || item->data(RoleKind).toInt() != r.kind ||
+		    item->data(RoleUuid).toString() != r.uuid || item->data(RolePath).toList() != path ||
+		    item->data(RoleCanvas).toString() != r.canvas || item->data(RoleColor).toString() != r.color ||
+		    item->data(RolePlaced).toBool() != r.placed || item->data(RoleHasKids).toBool() != (item->rowCount() > 0) ||
+		    (r.kind != RowPlan::Header && item->toolTip() != r.name) ||
+		    !matchesProjection(item, plan, pos, depth + 1))
+			return false;
+	}
+	return true;
+}
+
+static void replay(TreeDock &dock, AnchorModel &model, int seed, int steps)
+{
+	auto *bridge = ObsBridge::get();
+	auto &store = bridge->store;
+	store.clear();
+	QRandomGenerator rng(seed);
+	QString snapshot = store.toJson();
+	const QString header = QString::fromUtf8(obs_module_text("SceneAnchor.UnfiledHeader"));
+	for (int step = 0; step < steps; ++step) {
+		std::vector<NodePath> folders{{}}, placed;
+		for (const auto &row : planProjection(store, bridge->liveCanvases())) {
+			if (row.kind == RowPlan::Folder)
+				folders.push_back(row.path);
+			if (!row.path.empty())
+				placed.push_back(row.path);
+		}
+		const auto &dest = folders[rng.bounded(int(folders.size()))];
+		const auto &scene = g_scenes[rng.bounded(int(g_scenes.size()))];
+		const int index = rng.bounded(6);
+		const int op = rng.bounded(10);
+		if (placed.empty() || (op == 0 && folders.size() < 10))
+			store.insertFolder(g_canvas, dest, index, "Same");
+		else if (op == 1)
+			store.placeScene(g_canvas, scene.uuid, dest, index);
+		else if (op == 2) {
+			const auto current = store.toJson();
+			store.fromJson(snapshot);
+			snapshot = current;
+		} else if (op == 3)
+			std::reverse(g_scenes.begin(), g_scenes.end());
+		else {
+			const auto &path = placed[rng.bounded(int(placed.size()))];
+			switch (op) {
+			case 4: store.removeNode(g_canvas, path); break;
+			case 5: store.dissolveFolder(g_canvas, path); break;
+			case 6: store.setColor(g_canvas, path, index % 2 ? "#ff2255" : ""); break;
+			case 7: store.renameFolder(g_canvas, path, QString::number(step)); break;
+			default: store.moveNodes(g_canvas, {path}, dest, index); break;
+			}
+		}
+		const auto json = store.toJson();
+		const auto plan = planProjection(store, bridge->liveCanvases(), header);
+		g_log.clear();
+		dock.rebuild();
+		QCoreApplication::processEvents();
+		size_t pos = 0;
+		if (!matchesProjection(model.invisibleRootItem(), plan, pos, 0) || pos != plan.size() ||
+		    json != store.toJson()) {
+			std::fprintf(stderr, "projection mismatch seed=%d step=%d\n", seed, step);
+			++failures;
+			return;
+		}
+	}
 }
 
 int main(int argc, char **argv)
@@ -233,6 +312,91 @@ int main(int argc, char **argv)
 	view->clicked(alpha);
 	CHECK(g_program == QStringLiteral("s1"));
 	g_dclickMode = "transition";
+
+	// 外部改名只影响目标行。排队期间再次改名时，以 OBS 最终状态为准。
+	auto *model = dock.findChild<AnchorModel *>();
+	CHECK(model);
+	if (!model)
+		return 1;
+	QPersistentModelIndex keep(findRow(view, "Alpha"));
+	g_log.clear();
+	g_scenes[1].name = "Temporary";
+	emit bridge->sceneRenamed("s2");
+	g_scenes[1].name = "Final";
+	emit bridge->sceneRenamed("s2");
+	QCoreApplication::processEvents();
+	CHECK(keep.isValid());
+	CHECK(findRow(view, "Final").data(Qt::ToolTipRole) == "Final");
+	bool chipUpdated = false;
+	for (auto *button : dock.findChildren<QToolButton *>())
+		chipUpdated |= button->accessibleName() == "Final";
+	CHECK(chipUpdated);
+	search->setText("Needle");
+	CHECK(noMatch->isVisible());
+	g_scenes[2].name = "Needle";
+	emit bridge->sceneRenamed("s3");
+	QCoreApplication::processEvents();
+	CHECK(findRow(view, "Needle").isValid());
+	CHECK(labelWithText(dock, "SceneAnchor.FilterNoDrag") == filterStatus);
+	g_scenes[2].name = "Gamma";
+	emit bridge->sceneRenamed("s3");
+	QCoreApplication::processEvents();
+	CHECK(labelWithText(dock, "SceneAnchor.NoMatch") == noMatch);
+	search->clear();
+	QCoreApplication::processEvents();
+	for (const auto &msg : g_log)
+		CHECK(!msg.startsWith("switch ") && !msg.startsWith("rename "));
+
+	// 同名文件夹交换位置时，选中必须跟着原对象，不能落在占用旧路径的行上。
+	bridge->store.clear();
+	CHECK(bridge->store.insertFolder(g_canvas, {}, 0, "Same"));
+	CHECK(bridge->store.insertFolder(g_canvas, {}, 1, "Same"));
+	dock.rebuild();
+	view->setCurrentIndex(view->model()->index(0, 0));
+	const auto key = view->currentIndex().data(RoleKey);
+	CHECK(bridge->store.moveNodes(g_canvas, {{0}}, {}, 2));
+	dock.rebuild();
+	CHECK(view->currentIndex().row() == 1 && view->currentIndex().data(RoleKey) == key);
+	CHECK(!bridge->store.toJson().contains(key.toString()));
+	// 跨父项移动后解散，再撤销快照。没有移动的兄弟行不能被销毁。
+	const QPersistentModelIndex sibling(model->index(0, 0));
+	CHECK(bridge->store.placeScene(g_canvas, "s1", {1}, 0));
+	CHECK(bridge->store.setColor(g_canvas, {1, 0}, "#e03232"));
+	g_icons = false;
+	g_log.clear();
+	emit bridge->needsRebuild();
+	emit bridge->needsRebuild();
+	QCoreApplication::processEvents();
+	CHECK(g_log.filter("rebuild:").size() == 1);
+	CHECK(sibling.isValid());
+	auto *child = model->item(1)->child(0);
+	CHECK(child && child->data(Qt::ForegroundRole).isValid() && child->icon().isNull());
+	if (!child)
+		return 1;
+	const auto saved = bridge->store.toJson();
+	CHECK(bridge->store.dissolveFolder(g_canvas, {1}));
+	CHECK(bridge->store.setColor(g_canvas, {1}, ""));
+	g_icons = true;
+	dock.rebuild();
+	CHECK(sibling.isValid());
+	CHECK(model->item(1) == child && !child->data(Qt::ForegroundRole).isValid());
+	CHECK(bridge->store.fromJson(saved));
+	dock.rebuild();
+	CHECK(model->item(1)->child(0) == child);
+	CHECK(model->item(1)->child(0) && model->item(1)->child(0)->data(RoleColor) == "#e03232");
+	// 延迟改名到达前场景已删除，不能回写旧名或触发切换。
+	emit bridge->sceneRenamed("s1");
+	g_scenes.erase(g_scenes.begin());
+	dock.rebuild();
+	QCoreApplication::processEvents();
+	CHECK(!findRow(view, "Alpha").isValid());
+	g_scenes.push_back({"s1", "Alpha"});
+
+	const bool stress = qEnvironmentVariableIsSet("SA_STRESS");
+	if (stress)
+		dock.hide();
+	for (int seed = 1; seed <= (stress ? 100 : 3) && !failures; ++seed)
+		replay(dock, *model, seed, stress ? 1000 : 80);
 
 	if (failures) {
 		std::printf("%d FAILURES\n", failures);

@@ -21,6 +21,7 @@ class QMimeData;
 
 enum AnchorRoles {
 	RoleKind = Qt::UserRole + 1, // int(RowPlan::Kind)
+	RoleKey,                     // RowPlan::key()，位置改变时不变
 	RoleUuid,                    // QString
 	RolePath,                    // QVariantList<int>
 	RoleCanvas,                  // QString
@@ -39,7 +40,7 @@ public:
 	QMimeData *mimeData(const QModelIndexList &indexes) const override;
 	bool canDropMimeData(const QMimeData *data, Qt::DropAction action, int row, int column,
 			     const QModelIndex &parent) const override;
-	// 恒返回 false：applyTreeOp 已触发全量重建，不让 Qt 再自己搬行（J-3）
+	// 恒返回 false：applyTreeOp 已排队同步模型，不让 Qt 再自己搬行（J-3）
 	bool dropMimeData(const QMimeData *data, Qt::DropAction action, int row, int column,
 			  const QModelIndex &parent) override;
 	Qt::DropActions supportedDropActions() const override;
@@ -52,12 +53,14 @@ public:
 public slots:
 	void rebuild();
 private slots:
+	void onSceneRenamed(const QString &uuid);
 	void onSceneStateChanged();
 	void onContextMenu(const QPoint &pos);
 
 private:
 	QStandardItem *itemAtSourceIndex(const QModelIndex &proxyIdx) const; // proxy → source item
 	NodePath pathOfItem(const QStandardItem *it) const;
+	void restoreExpansion();
 	void refreshMru(); // store.mru() → mruBar_ 里的可点击 chips（只做主画布）
 	// 只改旧/新 program/preview 涉及的行。之前每次切换都遍历整棵树 setFont，
 	// 600 场景时这会是 O(N) 的 dataChanged 风暴。
@@ -75,13 +78,8 @@ private:
 	void updateStatus();      // 过滤态的一句话状态：无匹配 / 搜索中禁拖
 	bool hintWanted_ = false; // 树里没有文件夹 = 想显示提示；能不能真显示由 updateHintCap 定
 	int mruWidth_ = -1;
-	// fix round 1 Important：右键菜单的动作要到 QMenu::exec() 的嵌套事件循环里点击才执行，
-	// 菜单开着的这段时间任何 OBS 事件（主题切换、脚本/热键建删场景……直播场景下都不算罕见）
-	// 都可能经 needsRebuild() 触发 rebuild()，而 rebuild() 会 removeRows 摧毁全部 item/index。
-	// 菜单构建时捕获的 QStandardItem*/QModelIndex 到点击时可能已经是悬空指针/失效索引。
-	// 改名动作按身份（uuid 或 canvas+path）在点击时重新定位，找不到就是那一行已经不在了，静默无操作。
-	QModelIndex findSceneIndex(const QString &uuid) const;
-	QModelIndex findFolderIndex(const QString &canvas, const NodePath &path) const;
+	// 菜单和延迟编辑跨事件循环，按身份重新找行，不能捕获可能失效的索引。
+	QModelIndex findRowIndex(const QString &key) const;
 	QLineEdit *search_ = nullptr;
 	QLabel *hint_ = nullptr;           // 无文件夹时的空状态引导，建了第一个就自动隐藏
 	QLabel *status_ = nullptr;         // 见 updateStatus()
@@ -95,27 +93,15 @@ private:
 	QTreeView *view_ = nullptr;
 	AnchorModel *model_ = nullptr;
 	QSortFilterProxyModel *proxy_ = nullptr;
-	// uuid → 场景行。切换高亮只查这几个 key，不再全树扫描。
-	QHash<QString, QStandardItem *> sceneItems_;
+	// 场景直接用 OBS UUID，文件夹和表头使用带前缀的键。
+	QHash<QString, QStandardItem *> items_;
 	QString lastProg_, lastPrev_;
 	QHash<QString, QIcon> tintedIcons_; // key: 基础图标 cacheKey + 颜色
 	QToolButton *btnAddScene_ = nullptr, *btnAddFolder_ = nullptr, *btnRemove_ = nullptr;
 	QToolButton *btnSettings_ = nullptr;
 	bool rebuilding_ = false;
-	quint64 expansionGeneration_ = 0; // 延后应用展开态时，丢弃已被新 rebuild 淘汰的模型指针
+	quint64 expansionGeneration_ = 0; // 只执行最后一次展开态恢复
 	QTimer clickSwitchTimer_;         // 单击切换等过一个双击间隔，避免吞掉双击动作
 	QString pendingClickUuid_;
-	// J-7 改名缺口（K-2②）：itemChanged 里改名一个 Folder 后，紧接着触发的这次 rebuild() 要用
-	// "刚提交的新名字"去匹配选中恢复，而不是重新信任 it->text()（改名与嵌套重建之间的时序不保证
-	// 总是已经生效）。改名操作把目标 (canvas, path, newName) 记在这里，rebuild() 消费一次后清空，
-	// 不匹配的后续 rebuild 不受影响。path 不变是前提——renameFolder 只改名字不挪动位置。
-	QString pendingRenameCanvas_;
-	NodePath pendingRenamePath_;
-	QString pendingRenameName_;
-	bool hasPendingRename_ = false;
-	// 新建文件夹后自动进入改名：把刚插入的位置记下来，等队列里的这次 rebuild 完成后
-	// 找到对应行、展开父链、选中并打开编辑器。只消费一次。
-	QString pendingEditCanvas_;
-	NodePath pendingEditPath_;
-	bool hasPendingEdit_ = false;
+	QString pendingEditKey_; // 新建文件夹后按身份打开编辑器
 };

@@ -152,7 +152,12 @@ ctest --test-dir build_tests --output-on-failure
 cmake --build build_tests --target bench_dock
 ./build_tests/bench_dock
 BENCH_NO_MRU=1 ./build_tests/bench_dock
+./build_tests/bench_dock --rename 600 8
+./build_tests/bench_dock --rename 600 599 --trace
+SA_STRESS=1 ./build_tests/test_dock_ui
 ```
+
+`--rename` 接收场景总数和从 0 开始的目标序号。每轮预热 3 次，再测 37 次，从通知到 Qt 处理事件，单位为微秒。`--trace` 另统计包括预热在内的行增删与数据变更，计时对比时关闭。默认基准的 `rebuild` 测量相同数据的重复同步。设置 `SA_STRESS` 后，面板测试按 100 个随机种子各执行 1000 步，每步对照完整投影。
 
 ## 设计说明
 

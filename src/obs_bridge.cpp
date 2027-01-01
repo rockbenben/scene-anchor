@@ -182,7 +182,7 @@ void ObsBridge::frontendEvent(enum obs_frontend_event event, void *ptr)
 
 // source_rename 是 libobs 全局信号，调用方线程不定——可以是发起改名的脚本/obs-websocket 线程，
 // 也可能是 UI 线程（OBS 自己的改名 UI、我们自己的 renameScene）。不能在这里碰任何 Qt 部件：
-// 排队一个到 bridge 对象所在线程（UI 线程）的调用，真正的 emit 在那次排队调用里发生。
+// 只复制 UUID，接收端排队回 UI 线程再取实时名，不跨线程保留 source。
 // 只会收到主画布场景的改名——而树里也只有主画布场景，两者正好吻合，见 connect 调用旁的注释。
 void ObsBridge::sourceRenamed(void *ptr, calldata_t *cd)
 {
@@ -190,7 +190,7 @@ void ObsBridge::sourceRenamed(void *ptr, calldata_t *cd)
 	obs_source_t *source = static_cast<obs_source_t *>(calldata_ptr(cd, "source"));
 	if (!obs_scene_from_source(source))
 		return; // 只关心场景改名；普通 source 改名跟树无关，逐个重建太浪费
-	QMetaObject::invokeMethod(b, [b] { emit b->needsRebuild(); }, Qt::QueuedConnection);
+	emit b->sceneRenamed(QString::fromUtf8(obs_source_get_uuid(source)));
 }
 
 // 只报告主画布。副画布（Aitum Vertical 等插件用 obs_frontend_add_canvas 建的）故意不进树，
@@ -553,7 +553,7 @@ void ObsBridge::renameScene(const QString &uuid, const QString &newName)
 {
 	const QString name = newName.trimmed();
 	if (name.isEmpty()) {
-		emit needsRebuild();
+		emit sceneRenamed(uuid);
 		return;
 	} // 空名：还原显示，不动 OBS
 	obs_source_t *self = obs_get_source_by_uuid(uuid.toUtf8().constData());
@@ -563,16 +563,16 @@ void ObsBridge::renameScene(const QString &uuid, const QString &newName)
 	if (clash && clash != self) { // 名字被占：还原显示（原生同款约束）
 		obs_source_release(clash);
 		obs_source_release(self);
-		emit needsRebuild();
+		emit sceneRenamed(uuid);
 		return;
 	}
 	if (clash)
 		obs_source_release(clash);
-	// 改名不发 SCENE_LIST_CHANGED（OBSBasic::RenameSources 这条路径不 emit 任何 OBS 前端事件，
-	// obs_source_set_name 本身也不发）——这一行过去的注释是错的。行文字已经是用户刚提交的新名字，
-	// 不需要为了刷新显示而重建；libobs 的全局 source_rename 信号会异步再触发一次
-	// needsRebuild()（见 ObsBridge::sourceRenamed），良性的一次多余重建，不必特意去重。
-	obs_source_set_name(self, name.toUtf8().constData());
+	// 成功改名由 source_rename 通知。去掉空白后若与原名相同，OBS 不发信号。
+	if (name == QString::fromUtf8(obs_source_get_name(self)))
+		emit sceneRenamed(uuid);
+	else
+		obs_source_set_name(self, name.toUtf8().constData());
 	obs_source_release(self);
 }
 

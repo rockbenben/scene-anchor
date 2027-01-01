@@ -11,6 +11,7 @@
 #include <QApplication>
 #include <QCoreApplication>
 #include <QElapsedTimer>
+#include <QMetaMethod>
 #include <QTreeView>
 #include <cstdio>
 
@@ -19,11 +20,87 @@ static void process()
 	QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
 }
 
+// 同一份量具可以在改造前后编译。计时从 bridge 的通知开始，包含排队、视图更新和延迟销毁。
+static int benchRename(TreeDock &dock, int k, bool trace)
+{
+	auto *bridge = ObsBridge::get();
+	const auto *meta = bridge->metaObject();
+	const int signalIndex = meta->indexOfSignal("sceneRenamed(QString)");
+	const bool patch = signalIndex >= 0;
+	const auto signal = meta->method(patch ? signalIndex : meta->indexOfSignal("needsRebuild()"));
+	auto *view = dock.findChild<QTreeView *>();
+	auto *model = dock.findChild<AnchorModel *>();
+	if (!signal.isValid() || !view || !model)
+		return 1;
+	auto *proxy = view->model();
+	auto &scene = g_scenes[static_cast<size_t>(k)];
+	const auto current = view->currentIndex().data(RoleUuid);
+	const int row = k + 1; // 未归类表头占第一行
+	const bool visible = view->viewport()->rect().intersects(view->visualRect(proxy->index(row, 0)));
+
+	int added = 0, removed = 0, changed = 0;
+	QObject counters;
+	if (trace) {
+		QObject::connect(model, &QAbstractItemModel::rowsInserted, &counters,
+				 [&](const QModelIndex &, int a, int b) { added += b - a + 1; });
+		QObject::connect(model, &QAbstractItemModel::rowsRemoved, &counters,
+				 [&](const QModelIndex &, int a, int b) { removed += b - a + 1; });
+		QObject::connect(model, &QAbstractItemModel::dataChanged, &counters, [&] { ++changed; });
+	}
+
+	constexpr int runs = 37;
+	qint64 total = 0;
+	QElapsedTimer timer;
+	for (int i = -3; i < runs; ++i) {
+		g_log.clear();
+		scene.name = QString("Renamed %1").arg(i);
+		timer.start();
+		const bool sent = patch ? signal.invoke(bridge, Qt::DirectConnection, Q_ARG(QString, scene.uuid))
+					: signal.invoke(bridge, Qt::DirectConnection);
+		process();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		process();
+		if (i >= 0)
+			total += timer.nsecsElapsed();
+
+		const auto idx = proxy->index(row, 0);
+		if (!sent || idx.data() != scene.name || idx.data(Qt::ToolTipRole) != scene.name ||
+		    idx.data(RoleUuid) != scene.uuid || view->currentIndex().data(RoleUuid) != current ||
+		    proxy->rowCount() != int(g_scenes.size()) + 1) {
+			std::fprintf(stderr, "rename verification failed at iteration %d\n", i);
+			return 1;
+		}
+		for (const auto &msg : g_log) {
+			if (!msg.startsWith("rebuild:") && !msg.startsWith("refreshMru:")) {
+				std::fprintf(stderr, "unexpected OBS action: %s\n", qPrintable(msg));
+				return 1;
+			}
+		}
+	}
+	std::printf("n=%zu k=%d visible=%d patch=%d us=%.3f", g_scenes.size(), k, visible, patch,
+		    double(total) / runs / 1000);
+	if (trace)
+		std::printf(" add=%d del=%d chg=%d", added, removed, changed);
+	std::puts(" OK");
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	qputenv("QT_QPA_PLATFORM", "minimal");
 	qputenv("QT_PLUGIN_PATH", SA_QT_PLUGIN_PATH);
 	QApplication app(argc, argv);
+
+	const auto args = app.arguments();
+	const bool rename = args.value(1) == "--rename";
+	const int count = rename ? args.value(2).toInt() : 600;
+	bool validIndex = false;
+	const int target = args.value(3).toInt(&validIndex);
+	const bool trace = args.size() == 5 && args.at(4) == "--trace";
+	if (rename && (count < 5 || !validIndex || target < 0 || target >= count || (args.size() != 4 && !trace))) {
+		std::fprintf(stderr, "usage: bench_dock --rename <scenes >= 5> <zero-based index> [--trace]\n");
+		return 2;
+	}
 
 	g_canvas = "canvas-main";
 	g_program = "s0";
@@ -32,7 +109,7 @@ int main(int argc, char **argv)
 	g_mru = qgetenv("BENCH_NO_MRU").isEmpty();
 	g_selectSwitches = true;
 	g_dclickMode = "transition";
-	for (int i = 0; i < 600; ++i)
+	for (int i = 0; i < count; ++i)
 		g_scenes.push_back({QString("s%1").arg(i), QString("Scene %1").arg(i + 1)});
 
 	auto *bridge = ObsBridge::get();
@@ -45,6 +122,8 @@ int main(int argc, char **argv)
 	process();
 	dock.rebuild();
 	process();
+	if (rename)
+		return benchRename(dock, target, trace);
 
 	QElapsedTimer timer;
 	constexpr int kRebuilds = 20;

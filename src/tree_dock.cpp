@@ -31,6 +31,7 @@
 #include <QPixmap>
 #include <QResizeEvent>
 #include <QScreen>
+#include <QScopedValueRollback>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSortFilterProxyModel>
@@ -43,6 +44,7 @@
 #include <algorithm>
 #include <cmath>
 #include <tuple>
+#include <utility>
 #include <climits>
 #include <obs-frontend-api.h>
 #include <obs-module.h>
@@ -450,7 +452,7 @@ bool AnchorModel::dropMimeData(const QMimeData *data, Qt::DropAction, int row, i
 			any |= b->store.placeScene(canvas, u, destFolder, base + off++);
 		return any;
 	});
-	return false; // 不让 Qt 自己动行——applyTreeOp 已触发全量重建，二者打架（J-3）
+	return false; // 不让 Qt 自己动行——applyTreeOp 已排队同步模型，二者打架（J-3）
 }
 
 TreeDock::TreeDock()
@@ -639,18 +641,17 @@ TreeDock::TreeDock()
 	btnSettings_->setMenu(settingsMenu);
 
 	auto *b = ObsBridge::get();
-	// 必须是 QueuedConnection，不是风格偏好，是承重的（论坛用户 alladjex 的 c0000005 崩溃）。
-	// rebuild() 会 removeRows(0, rowCount) 销毁全部 QStandardItem，而 needsRebuild 的多数发出点
-	// 都在 Qt 自己的模型信号栈里：改名提交走 QStyledItemDelegate::setModelData →
-	// QSortFilterProxyModel::setData → QStandardItem::setData → dataChanged。直连时我们的槽
-	// 在这条栈中间把 item 全删了，等控制权回到 Qt，两个还没跑完的接收方就踩空：
-	//   ① QStandardItemModelPrivate::_q_emitItemChanged 的 row/column 循环还要再取 q->index()；
-	//   ② 排在它后面的 QSortFilterProxyModelPrivate::_q_sourceDataChanged 拿着 source_top_left
-	//      调 .parent()，QStandardItemModel::parent() 直接解引用 internalPointer() —— 已释放的
-	//      QStandardItem，崩在 qt6gui。用户的崩溃报告栈正是这一串（proxy → qt6gui → 访问违例）。
-	// 同样的形状还有 AnchorModel::dropMimeData（在 QAbstractItemView::dropEvent 里）和右键菜单
-	// 动作（在 QMenu::exec 的嵌套事件循环里）。排队一次，让 Qt 的调用栈先展开完，全部消解。
-	connect(b, &ObsBridge::needsRebuild, this, &TreeDock::rebuild, Qt::QueuedConnection);
+	// 编辑提交和拖放都可能在 Qt 的模型通知栈中触发同步。必须排队，避免代理仍在
+	// 使用旧索引时移除行（曾引发 qt6gui 访问违例）。libobs 的改名信号还可能来自其他线程。
+	// 创建和复制等操作可能同时收到 store 和前端的通知，同一轮只投影一次。
+	auto *sync = new QTimer(this);
+	sync->setSingleShot(true);
+	connect(b, &ObsBridge::needsRebuild, this, [sync] {
+		if (!sync->isActive())
+			sync->start(0);
+	});
+	connect(sync, &QTimer::timeout, this, &TreeDock::rebuild);
+	connect(b, &ObsBridge::sceneRenamed, this, &TreeDock::onSceneRenamed, Qt::QueuedConnection);
 	connect(b, &ObsBridge::sceneStateChanged, this, &TreeDock::onSceneStateChanged);
 	connect(view_, &QTreeView::customContextMenuRequested, this, &TreeDock::onContextMenu);
 
@@ -671,8 +672,7 @@ TreeDock::TreeDock()
 			view_->setDragDropMode(QAbstractItemView::InternalMove);
 			updateStatus();
 			updateHintCap();
-			rebuild(); // 恢复 store 记录的展开态——过滤期间 expandWrite 已抑制回写，store 未被
-				   // expandAll() 或过滤中的手动折叠污染，这里重建即是精确回到过滤前的样子
+			restoreExpansion();
 		}
 	});
 
@@ -693,28 +693,12 @@ TreeDock::TreeDock()
 			const QString cv = it->data(RoleCanvas).toString();
 			const NodePath p = pathOfItem(it);
 			const QString name = it->text().trimmed();
-			// 空名：renameFolder 会拒绝（返回 false），applyTreeOp 因而不会重建——item 显示会卡在
-			// 用户刚提交的空字符串上，直到下次不相关的 rebuild 才刷回原名，等于又一次"改名成功然后
-			// 自己变回去"的静默蒸发（本任务要根治的那类症状）。跟 renameScene 对空名的处理对齐，
-			// 强制立即刷回。
-			if (name.isEmpty()) {
-				bb->needsRebuild();
+			const auto *cur = bb->store.nodeAt(cv, p);
+			if (!cur || cur->key() != it->data(RoleKey).toString() || name.isEmpty() || cur->name == name) {
+				if (!cur || cur->name != it->text())
+					bb->needsRebuild();
 				return;
 			}
-			// fix round 1 Important：提交了跟当前存的名字完全一样的名字（原样回车，或改了又改回来）——
-			// renameFolder 会返回 true 但 before==after，applyTreeOp 提前 return 不会 emit
-			// needsRebuild()，若还是照常设了 pendingRename*_，这几个成员会摆在原处直到某次不相关的
-			// rebuild 才被消费。今天推不出真的选错（Task 9 的位置+名字双重校验兜底），但这份"安全"
-			// 靠的是一条没写下来的隐含前提，不如在源头短路掉——跟空名短路同一位置，此处不用刷新
-			// （显示本就没错，不像空名那种需要强制刷回）。
-			if (const TreeNode *cur = bb->store.nodeAt(cv, p); cur && cur->name == name)
-				return;
-			// K-2②（J-7 改名缺口）：记下这次改名的目标，供本次改名触发的 rebuild() 做选中恢复时
-			// 使用，不依赖 it->text() 在嵌套/后续 rebuild 里仍然可靠——见头文件里对这几个成员的注释。
-			pendingRenameCanvas_ = cv;
-			pendingRenamePath_ = p;
-			pendingRenameName_ = name;
-			hasPendingRename_ = true;
 			bb->applyTreeOp(obs_module_text("SceneAnchor.Undo.RenameFolder"),
 					[&] { return bb->store.renameFolder(cv, p, name); });
 		} else if (kind == RowPlan::Scene) {
@@ -930,9 +914,7 @@ void TreeDock::addFolder(const QString &canvas, const NodePath &parent, int inde
 		return;
 	// 新建的文件夹先选中再进入改名：否则它只是树里多出一行叫「新文件夹」的东西，
 	// 用户得自己发现 F2/右键改名——连续点两次就得到两个一模一样的行。
-	pendingEditCanvas_ = canvas;
-	pendingEditPath_ = createdPath;
-	hasPendingEdit_ = true;
+	pendingEditKey_ = b->store.nodeAt(canvas, createdPath)->key();
 }
 
 void TreeDock::updateCreateAvailability()
@@ -979,19 +961,64 @@ NodePath TreeDock::pathOfItem(const QStandardItem *it) const
 	return p;
 }
 
-QModelIndex TreeDock::findSceneIndex(const QString &uuid) const
+QModelIndex TreeDock::findRowIndex(const QString &key) const
 {
-	QStandardItem *it = sceneItems_.value(uuid, nullptr);
+	QStandardItem *it = items_.value(key, nullptr);
 	return it ? proxy_->mapFromSource(model_->indexFromItem(it)) : QModelIndex();
 }
 
-QModelIndex TreeDock::findFolderIndex(const QString &canvas, const NodePath &path) const
+// 自底向上摘出跨父级移动的行，再删除消失的节点。解散文件夹时，子项因此能
+// 在旧父项销毁前脱离；takeRow 转移的所有权由本次投影的 insertRow 接回。
+static void detachRows(QStandardItem *parent, const QHash<QStandardItem *, QStandardItem *> &destinations)
 {
-	for (QStandardItem *it : model_->findItems(QStringLiteral("*"), Qt::MatchWildcard | Qt::MatchRecursive))
-		if (it->data(RoleKind).toInt() == RowPlan::Folder && it->data(RoleCanvas).toString() == canvas &&
-		    pathOfItem(it) == path)
-			return proxy_->mapFromSource(model_->indexFromItem(it));
-	return {};
+	for (int row = parent->rowCount() - 1; row >= 0; --row) {
+		auto *item = parent->child(row);
+		if (item->rowCount())
+			detachRows(item, destinations);
+		auto *dest = destinations.value(item);
+		if (!dest)
+			parent->removeRow(row);
+		else if (dest != parent)
+			parent->takeRow(row);
+	}
+}
+
+struct Placement {
+	QStandardItem *item;
+	QStandardItem *parent;
+	int row;
+};
+
+static std::vector<Placement> prepareRows(QStandardItem *root, const std::vector<RowPlan> &plan,
+					  QHash<QString, QStandardItem *> &items)
+{
+	// 先确定所有新父项，再修改 Qt 树。投影为先序，同层顺序就是最终行序。
+	std::vector<Placement> rows;
+	rows.reserve(plan.size());
+	struct Parent {
+		QStandardItem *item;
+		int row;
+	};
+	std::vector<Parent> stack{{root, 0}};
+	QHash<QStandardItem *, QStandardItem *> destinations;
+	QHash<QString, QStandardItem *> next;
+	for (const auto &r : plan) {
+		stack.resize(r.depth + 1);
+		auto &parent = stack.back();
+		const auto key = r.key();
+		auto *item = items.value(key);
+		if (!item) {
+			item = new QStandardItem;
+			item->setData(key, RoleKey);
+		}
+		next.insert(key, item);
+		destinations.insert(item, parent.item);
+		rows.push_back({item, parent.item, parent.row++});
+		stack.push_back({item, 0});
+	}
+	items.swap(next);
+	detachRows(root, destinations);
+	return rows;
 }
 
 void TreeDock::rebuild()
@@ -999,7 +1026,6 @@ void TreeDock::rebuild()
 	if (rebuilding_)
 		return;
 	rebuilding_ = true;
-	const quint64 expansionGen = ++expansionGeneration_;
 
 	// Task 12 fix round 1：图标按主题分色（见 anchorFolderIcon/anchorSceneIcon），
 	// THEME_CHANGED 触发的这次 rebuild 必须真的换色——static 缓存会把第一次主题下的
@@ -1036,33 +1062,7 @@ void TreeDock::rebuild()
 		btnRemove_->setStyleSheet(QStringLiteral("QToolButton { border: 1px solid %1; }").arg(danger.name()));
 	}
 
-	// 保存视图状态。Folder 行的 RoleUuid 恒为空（J-7）：只存 selUuid 会让选中文件夹时
-	// selUuid 取到空串，下面的恢复逻辑会静默回落到"当前场景"——本任务首次能建文件夹，此缺陷随即可达。
-	// 因此 Folder 额外记 (canvas, path, name) 作为恢复键；Scene 仍按 uuid（跨重建路径不变，uuid 才稳）。
-	// path 是位置匹配不是身份匹配：拖拽（本任务旗舰功能）会让别的文件夹滑进原文件夹腾出的
-	// 那个 (canvas, path)，仅凭位置匹配会静默选中"别人"。name 不是唯一 key，但配合位置足够
-	// 强——恢复时位置+名字任一对不上就清空选中，只退化成"没选中"而不是"选错"（Important 修复）。
-	QString selUuid, selFolderCanvas, selFolderName;
-	NodePath selFolderPath;
-	bool selIsFolder = false;
-	if (view_->currentIndex().isValid())
-		if (QStandardItem *it = itemAtSourceIndex(view_->currentIndex())) {
-			selUuid = it->data(RoleUuid).toString();
-			if (it->data(RoleKind).toInt() == RowPlan::Folder) {
-				selIsFolder = true;
-				selFolderCanvas = it->data(RoleCanvas).toString();
-				selFolderPath = pathOfItem(it);
-				selFolderName = it->text();
-			}
-		}
-	// K-2②（J-7 改名缺口）：若这次 rebuild 正是由"刚改名一个 Folder"触发的，用改名时记下的新名字
-	// 覆盖上面捕获到的 selFolderName——不依赖 it->text() 在这次 rebuild 里必然已经是新名字。
-	// path 不变（renameFolder 只改名不挪位置），所以只需要覆盖名字这一项。一次性消费，不管这次
-	// 是否命中都清空，避免误用到跟这次改名无关的后续 rebuild。
-	if (selIsFolder && hasPendingRename_ && selFolderCanvas == pendingRenameCanvas_ &&
-	    selFolderPath == pendingRenamePath_)
-		selFolderName = pendingRenameName_;
-	hasPendingRename_ = false;
+	const QString selected = view_->currentIndex().data(RoleKey).toString();
 	const int scroll = view_->verticalScrollBar()->value();
 
 	auto *b = ObsBridge::get();
@@ -1073,28 +1073,28 @@ void TreeDock::rebuild()
 	const QString prog = b->currentSceneUuid();
 	const QString prev = b->currentPreviewUuid();
 
-	sceneItems_.clear();
-	model_->removeRows(0, model_->rowCount());
+	const auto rows = prepareRows(model_->invisibleRootItem(), plan, items_);
+
 	// 行高钉成「图标高与字体高的较大值 + 1」，与图标开不开无关。不钉的话关掉图标
 	// 行高从 18 掉到 15（量具实测），一个纯显示开关把整棵树重排一遍，正读着的行会跳位。
 	// 不用样式表写死像素：OBS 的 Appearance/FontScale 会变，这里跟着字体走。
 	const int rowH = qMax(view_->iconSize().height(), QFontMetrics(view_->font()).height()) + 2;
-	std::vector<QStandardItem *> parents{model_->invisibleRootItem()};
-	std::vector<std::pair<QStandardItem *, bool>> expandStates;
+	std::vector<QStandardItem *> folders;
 	int folderRows = 0, sceneRows = 0, unfiledRows = 0;
 
-	for (const auto &r : plan) {
-		auto *item = new QStandardItem(r.name);
+	for (size_t i = 0; i < plan.size(); ++i) {
+		const auto &r = plan[i];
+		const auto [item, parent, row] = rows[i];
+		item->setText(r.name);
 		item->setData(int(r.kind), RoleKind);
 		item->setData(r.uuid, RoleUuid);
 		QVariantList pl;
-		for (int i : r.path)
-			pl << i;
+		for (int part : r.path)
+			pl << part;
 		item->setData(pl, RolePath);
 		item->setData(r.canvas, RoleCanvas);
 		item->setData(r.placed, RolePlaced);
-		if (!r.color.isEmpty())
-			item->setData(r.color, RoleColor); // 右键菜单读它来标出当前选中的色
+		item->setData(r.color, RoleColor); // 右键菜单读它来标出当前选中的色
 		Qt::ItemFlags f = Qt::ItemIsEnabled | Qt::ItemIsSelectable;
 		if (r.kind == RowPlan::Folder)
 			f |= Qt::ItemIsDragEnabled | Qt::ItemIsDropEnabled | Qt::ItemIsEditable;
@@ -1123,6 +1123,10 @@ void TreeDock::rebuild()
 		// 两边一起关最干净：同层共用一条左边界、子项必然比父项靠右、宽度一分不浪费。
 		// 代价是空文件夹失去图标标识。拖放时不受影响：canDropMimeData 对场景返回 false，
 		// 只有文件夹会出现「落入」指示框，所以拖的时候仍分得清，未做额外补偿。
+		if (!icons && !item->icon().isNull())
+			item->setData({}, Qt::DecorationRole);
+		if (r.kind != RowPlan::Header && (icons || !tagText.isValid()) && item->data(Qt::ForegroundRole).isValid())
+			item->setData({}, Qt::ForegroundRole);
 		if (r.kind == RowPlan::Header) {
 			// 表头不染色、不给图标：它是段落标题，不是可切换的东西。用调色板的
 			// 占位色压暗一档，与 OBS 自己的分组标题同一读感。
@@ -1130,7 +1134,8 @@ void TreeDock::rebuild()
 		} else if (icons) {
 			const QIcon &base = r.kind == RowPlan::Folder ? folderIcon : sceneIcon;
 			if (!tag.isValid()) {
-				item->setIcon(base);
+				if (item->icon().cacheKey() != base.cacheKey())
+					item->setIcon(base);
 			} else {
 				// 同一 (基础图标, 标签色) 在多次 rebuild 之间复用染色结果；基础图标
 				// 按文件缓存，深浅主题是不同文件、cacheKey 不同，不会串色。
@@ -1139,7 +1144,8 @@ void TreeDock::rebuild()
 				auto cached = tintedIcons_.constFind(key);
 				if (cached == tintedIcons_.constEnd())
 					cached = tintedIcons_.insert(key, tintedIcon(base, tag));
-				item->setIcon(cached.value());
+				if (item->icon().cacheKey() != cached.value().cacheKey())
+					item->setIcon(cached.value());
 			}
 		} else if (tagText.isValid()) {
 			// 没有图标可染，颜色标签落到文字上。注意：这一行被选中时，样式会用
@@ -1148,18 +1154,19 @@ void TreeDock::rebuild()
 			item->setForeground(tagText);
 		}
 		if (r.kind == RowPlan::Scene) {
-			QFont f = item->font();
-			f.setBold(!prog.isEmpty() && r.uuid == prog);
-			f.setItalic(!prev.isEmpty() && r.uuid == prev);
-			item->setFont(f);
-			sceneItems_.insert(r.uuid, item);
+			QFont font = item->font();
+			font.setBold(!prog.isEmpty() && r.uuid == prog);
+			font.setItalic(!prev.isEmpty() && r.uuid == prev);
+			item->setFont(font);
 		}
-		parents[r.depth]->appendRow(item);
-		parents.resize(r.depth + 1);
-		parents.push_back(item);
+		if (parent->child(row) != item) {
+			if (item->model())
+				parent->takeRow(item->row());
+			parent->insertRow(row, item);
+		}
 		if (r.kind == RowPlan::Folder) {
 			++folderRows;
-			expandStates.push_back({item, r.expanded});
+			folders.push_back(item);
 		} else if (r.kind == RowPlan::Scene) {
 			++sceneRows;
 			if (!r.placed)
@@ -1173,52 +1180,14 @@ void TreeDock::rebuild()
 	// 文件夹有没有内容：构建完再回填。drawBranches 要用它来决定箭头的浓淡，而在绘制路径里
 	// 调 QSortFilterProxyModel::rowCount() 会创建代理的内部映射——那是在 paint 期间改动模型
 	// 状态，Qt 明确不建议。这里在构建期算好存进 role，绘制时只读。
-	for (const auto &[it, exp] : expandStates)
+	for (auto *it : folders)
 		it->setData(it->rowCount() > 0, RoleHasKids);
-	// 展开态必须等本轮事件循环结束、proxy 把新模型行映射出来后再应用。同步 setExpanded
-	// 在真实 OBS（Qt 6.11 + QSortFilterProxyModel）里会落在旧索引上，搜索期间被 expandAll
-	// 展开的文件夹就会在清空搜索后折不动；store 本身一直是对的。用 generation 丢弃
-	// 已被后续 rebuild 淘汰的旧 item 指针。
-	const auto expansion = expandStates;
-	QTimer::singleShot(0, this, [this, expansionGen, expansion] {
-		if (expansionGen != expansionGeneration_)
-			return;
-		if (!search_->text().isEmpty()) {
-			view_->expandAll();
-			return;
-		}
-		// 逐项设置而不是先 collapseAll 再展开：整树先折叠再展开在真机上会闪一下，
-		// 而这里本来就知道每个文件夹该开还是该关（搜索 expandAll 留下的开状态也靠
-		// exp=false 收回）。新建的 item 默认折叠，所以两向都显式设。
-		const bool wasRebuilding = rebuilding_;
-		rebuilding_ = true;
-		for (const auto &[it, exp] : expansion) {
-			const QModelIndex idx = proxy_->mapFromSource(model_->indexFromItem(it));
-			if (idx.isValid())
-				view_->setExpanded(idx, exp);
-		}
-		rebuilding_ = wasRebuilding;
-	});
+	restoreExpansion();
 
-	// 恢复选中：原选中是 folder → 按 (canvas, path) 找，且要求 name 也对得上，两者任一对不上
-	// 就不选（宁可"没选中"，不可"选错"——拖拽会让别的文件夹滑进原文件夹腾出的位置，见 J-7）；
-	// 原选中是 scene → 按 uuid 找；都没有（原本无选中）→ 落到当前场景。
-	// selIsFolder 时 selUuid 恒空，不会误落到当前场景。
-	const QString target = (!selUuid.isEmpty() || selIsFolder) ? selUuid : b->currentSceneUuid();
-	QStandardItem *restore = target.isEmpty() ? nullptr : sceneItems_.value(target, nullptr);
-	if (!restore && selIsFolder) {
-		for (QStandardItem *it :
-		     model_->findItems(QStringLiteral("*"), Qt::MatchWildcard | Qt::MatchRecursive)) {
-			if (it->data(RoleKind).toInt() == RowPlan::Folder &&
-			    it->data(RoleCanvas).toString() == selFolderCanvas && pathOfItem(it) == selFolderPath &&
-			    it->text() == selFolderName) {
-				restore = it;
-				break;
-			}
-		}
-	}
-	if (restore)
-		view_->setCurrentIndex(proxy_->mapFromSource(model_->indexFromItem(restore)));
+	// 同一行仍在原位时不碰 selectionModel，保留多选。移动导致索引失效时按身份恢复。
+	const QString target = selected.isEmpty() ? prog : selected;
+	if (view_->currentIndex().data(RoleKey).toString() != target)
+		view_->setCurrentIndex(findRowIndex(target));
 	// 先决定提示的显隐再恢复滚动位置：反过来的话，显隐引发的重排会改变滚动条量程，
 	// 刚设好的值被夹掉，用户眼里就是"建完文件夹视图跳了一下"。
 	hintWanted_ = folderRows == 0;
@@ -1250,13 +1219,10 @@ void TreeDock::rebuild()
 	lastPrev_ = prev;
 	refreshMru();
 	updateRemoveTooltip();
-	if (hasPendingEdit_) {
-		const QString cv = pendingEditCanvas_;
-		const NodePath path = pendingEditPath_;
-		hasPendingEdit_ = false;
-		// rebuild 本身是队列调用；再等一轮事件循环，让视图完成布局后再开编辑器。
-		QTimer::singleShot(0, this, [this, cv, path] {
-			const QModelIndex idx = findFolderIndex(cv, path);
+	if (!pendingEditKey_.isEmpty()) {
+		const QString key = std::exchange(pendingEditKey_, QString());
+		QTimer::singleShot(0, this, [this, key] {
+			const QModelIndex idx = findRowIndex(key);
 			if (!idx.isValid())
 				return;
 			for (QModelIndex p = idx.parent(); p.isValid(); p = p.parent())
@@ -1268,6 +1234,51 @@ void TreeDock::rebuild()
 			view_->edit(idx);
 		});
 	}
+}
+
+void TreeDock::restoreExpansion()
+{
+	// 等代理映射稳定后再恢复。读取最新 store，避免捕获已经删除的行或过期展开态。
+	const auto generation = ++expansionGeneration_;
+	QTimer::singleShot(0, this, [this, generation] {
+		if (generation != expansionGeneration_)
+			return;
+		QScopedValueRollback<bool> guard(rebuilding_, true);
+		if (!search_->text().isEmpty()) {
+			view_->expandAll();
+			return;
+		}
+		for (auto *item : std::as_const(items_)) {
+			if (item->data(RoleKind).toInt() != RowPlan::Folder)
+				continue;
+			const auto *node = ObsBridge::get()->store.nodeAt(item->data(RoleCanvas).toString(), pathOfItem(item));
+			if (node && item->data(RoleKey).toString() == node->key())
+				view_->setExpanded(proxy_->mapFromSource(item->index()), node->expanded);
+		}
+	});
+}
+
+void TreeDock::onSceneRenamed(const QString &uuid)
+{
+	auto *item = items_.value(uuid);
+	if (!item)
+		return; // 集合已切换或场景已删除，结构变化由列表事件处理
+	auto *bridge = ObsBridge::get();
+	const auto name = bridge->sceneNameIfMainCanvas(uuid);
+	if (name.isEmpty() || (item->text() == name && item->toolTip() == name))
+		return;
+
+	// 代理过滤可能改变当前行。显示同步不能触发改名回写或切换直播场景。
+	QScopedValueRollback<bool> guard(rebuilding_, true);
+	item->setText(name);
+	item->setToolTip(name);
+	if (!search_->text().isEmpty()) {
+		view_->expandAll();
+		updateStatus();
+		updateRemoveTooltip();
+	}
+	if (bridge->store.mru().contains(uuid))
+		refreshMru();
 }
 
 void TreeDock::onSceneStateChanged()
@@ -1290,7 +1301,7 @@ void TreeDock::applySceneHighlight(const QString &prog, const QString &prev)
 	for (const QString &u : affected) {
 		if (u.isEmpty())
 			continue;
-		QStandardItem *it = sceneItems_.value(u, nullptr);
+		QStandardItem *it = items_.value(u, nullptr);
 		if (!it)
 			continue;
 		QFont f = it->font();
@@ -1638,7 +1649,7 @@ void TreeDock::onContextMenu(const QPoint &pos)
 		QAction *sw = menu.addAction(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.Switch")));
 		connect(sw, &QAction::triggered, this, [b, uuid] { b->transitionToScene(uuid); });
 		menu.addSeparator();
-		// fix round 1 Important：改名按 uuid 在点击时重新定位行（见 findSceneIndex 注释），
+		// fix round 1 Important：改名按 uuid 在点击时重新定位行（见 findRowIndex 注释），
 		// 不捕获 pi——exec() 期间树可能已被外部事件重建，pi 会失效。
 		// 键盘手势此前在界面上零可见性：F2 改名实现了但没有任何地方说。用 \t 把键位
 		// 排到菜单右侧那一列——**只显字不注册** QAction 快捷键：注册会抢 OBS 的全局键
@@ -1646,7 +1657,7 @@ void TreeDock::onContextMenu(const QPoint &pos)
 		QAction *ren = menu.addAction(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.Rename")) +
 					      QStringLiteral("\tF2"));
 		connect(ren, &QAction::triggered, this, [this, uuid] {
-			const QModelIndex idx = findSceneIndex(uuid);
+			const QModelIndex idx = findRowIndex(uuid);
 			if (idx.isValid())
 				view_->edit(idx);
 		});
@@ -1839,14 +1850,14 @@ void TreeDock::onContextMenu(const QPoint &pos)
 				return;
 			b->createSceneInFolder(cv, p);
 		});
-		// fix round 1 Important：同场景分支，不捕获 pi，按 (cv, p) 在点击时重新定位。
+		// fix round 1 Important：同场景分支，不捕获 pi，按文件夹身份在点击时重新定位。
 		// 键盘手势此前在界面上零可见性：F2 改名实现了但没有任何地方说。用 \t 把键位
 		// 排到菜单右侧那一列——**只显字不注册** QAction 快捷键：注册会抢 OBS 的全局键
 		// （F2 现在是树的内建编辑触发，Esc 是只吃搜索框焦点的 WidgetShortcut）。
 		QAction *ren = menu.addAction(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.Rename")) +
 					      QStringLiteral("\tF2"));
-		connect(ren, &QAction::triggered, this, [this, cv, p] {
-			const QModelIndex idx = findFolderIndex(cv, p);
+		connect(ren, &QAction::triggered, this, [this, key = it->data(RoleKey).toString()] {
+			const QModelIndex idx = findRowIndex(key);
 			if (idx.isValid())
 				view_->edit(idx);
 		});

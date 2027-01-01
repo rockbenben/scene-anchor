@@ -18,6 +18,16 @@ struct RowPlan {
 	QString color;
 	bool expanded; // Folder：节点展开态
 	bool placed;   // scene：true = 来自 store
+	QString folderId = {};
+
+	QString key() const
+	{
+		if (kind == Folder)
+			return folderId;
+		if (kind == Header)
+			return QStringLiteral("header:") + canvas;
+		return uuid;
+	}
 };
 
 // unfiledLabel 非空时，未归类尾区之前会多出一条 Header 行（表头文案由调用方给——
