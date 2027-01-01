@@ -55,7 +55,7 @@
 
 到 [Releases](https://github.com/rockbenben/scene-anchor/releases) 下载对应平台的文件：**Windows** 是 `.exe` 安装包（也提供 `.zip`）；**macOS** 是 `.pkg` 安装包；**Linux** 是 `.deb`（`sudo apt install ./scene-anchor-*.deb`）。
 
-**2.0.0 只支持 OBS 33+。** OBS 32 用户请留在 1.0.1；这一版改用 OBS 33 的插件目录。
+**2.0.0 及以上版本只支持 OBS 33+。** OBS 32 用户请留在 1.0.1；自 2.0.0 起改用 OBS 33 的插件目录。
 
 **Windows：双击 `.exe` 就装完了。** 默认装进 `C:\ProgramData\obs-studio\plugins\`——这是 OBS 33 在 Windows 上给常规安装读取的全机插件目录，也是 OBS 更新时不会被清掉的那个。**便携版**请在安装向导里把目标指向含 `bin\64bit\obs64.exe` 的 OBS 根目录，它会改装到 `<OBS>\plugins\scene-anchor\`。安装包按你选的目录挑布局，并在两者之间切换时清掉旧位置的副本，避免 OBS 把插件加载两次。两个目标都是全机范围的目录，所以会要一次管理员权限。想卸载在「设置 → 应用」里能找到。安装包未做代码签名，Windows SmartScreen 会拦一下（*「Windows 已保护你的电脑」*），点**详细信息 → 仍要运行**即可。
 
@@ -99,7 +99,7 @@ C:\ProgramData\obs-studio\plugins\scene-anchor\data\locale\zh-CN.ini
 
 问题请提到 [GitHub Issues](https://github.com/rockbenben/scene-anchor/issues)。四样东西决定一份报告能不能被查下去：
 
-- **OBS 版本、平台，以及插件版本。**最后这项插件加载时会自己打进日志：`[scene-anchor] plugin loaded successfully (version 2.0.0)`。
+- **OBS 版本、平台，以及插件版本。**最后这项插件加载时会自己打进日志：`[scene-anchor] plugin loaded successfully (version 2.1.0)`。
 - **那一次运行的日志。**帮助 → 日志文件 → 上传当前日志文件会生成一个可分享的链接；本插件写的每一行都带 `[scene-anchor]` 前缀。
 - **你做了什么、预期什么、实际发生了什么**——以及是否涉及撤销或重做，那是本插件风险最高的代码路径。
 - **如果文件夹丢了，把场景集合本身附上**（场景集合 → 导出场景集合）。树就存在那个文件里，它本身就是证据；缺了它的「文件夹丢失」报告基本无法定位。
@@ -164,6 +164,10 @@ SA_STRESS=1 ./build_tests/test_dock_ui
 [`docs/design.md`](docs/design.md) 是设计规格：为什么把树存进集合 JSON、为什么完全不碰 OBS 的私有 Qt 内部、撤销模型怎么工作，以及哪些取舍是有意为之——包括本文只陈述结论的那些，比如图标开关为什么连文件夹一起管、展开箭头为什么自绘而不交给 Qt。源码注释引用它的章节号（`spec §2`、`spec §4`），不重复其中的论证。
 
 [`docs/pre-release-checklist.md`](docs/pre-release-checklist.md) 是人工验证清单，每一项都附着它当时量到的数据。发二进制之前跑一遍——尤其是动过删除、撤销、拖拽这三条路径之后，那里正是它唯一一个真实缺陷被抓到的地方。
+
+## AI 辅助说明
+
+本项目的开发过程使用了 AI 编程工具辅助编写 C++/Qt 代码、测试脚手架、文档以及中英文以外的语言文件草稿。方案设计、OBS 公开 API 约束、自动化单测与 UI 测试验收，以及 OBS 33（Windows x64）实机验证均由作者主导与复核。
 
 ## 关于 365 开源计划
 

@@ -41,8 +41,17 @@ endif()
 
 target_sources(
   ${CMAKE_PROJECT_NAME}
-  PRIVATE src/module.cpp src/obs_bridge.cpp src/obs_compat.cpp src/tree_dock.cpp src/tree_model.cpp
-          src/scene_menu.cpp src/mru_bar.cpp src/tree_store.cpp src/projection.cpp src/contrast.cpp
+  PRIVATE
+    src/module.cpp
+    src/obs_bridge.cpp
+    src/obs_compat.cpp
+    src/tree_dock.cpp
+    src/tree_model.cpp
+    src/scene_menu.cpp
+    src/mru_bar.cpp
+    src/tree_store.cpp
+    src/projection.cpp
+    src/contrast.cpp
 )
 
 # OBS 33 插件清单（libobs/obs-module.c 的 obs_module_load_metadata 会读插件 data 目录下的

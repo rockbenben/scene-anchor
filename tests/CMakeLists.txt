@@ -31,7 +31,8 @@ target_link_libraries(test_tree_store PRIVATE Qt6::Core Qt6::Gui)
 add_executable(ux_probe EXCLUDE_FROM_ALL ux_probe.cpp)
 target_link_libraries(ux_probe PRIVATE Qt6::Widgets)
 
-set(DOCK_SOURCES
+set(
+  DOCK_SOURCES
   fake_obs.cpp
   fake_obs.h
   ${CMAKE_CURRENT_SOURCE_DIR}/../src/tree_dock.cpp
@@ -49,11 +50,7 @@ set(DOCK_SOURCES
 
 # 最小 UI 回归：真的 TreeDock + fake_obs，离屏验证搜索状态、提示显隐、
 # 新建禁用和点击当前场景不重复切换。跑在 ctest 里，不依赖 OBS。
-add_executable(
-  test_dock_ui
-  test_dock_ui.cpp
-  ${DOCK_SOURCES}
-)
+add_executable(test_dock_ui test_dock_ui.cpp ${DOCK_SOURCES})
 target_include_directories(test_dock_ui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src ${SA_OBS_INCLUDE_DIR})
 target_compile_definitions(
   test_dock_ui
@@ -63,12 +60,7 @@ target_link_libraries(test_dock_ui PRIVATE Qt6::Widgets)
 set_property(TARGET test_dock_ui PROPERTY AUTOMOC ON)
 
 # 实时路径基准：600 场景的 rebuild 与切场景高亮，EXCLUDE_FROM_ALL，不进 ctest。
-add_executable(
-  bench_dock
-  EXCLUDE_FROM_ALL
-  bench_dock.cpp
-  ${DOCK_SOURCES}
-)
+add_executable(bench_dock EXCLUDE_FROM_ALL bench_dock.cpp ${DOCK_SOURCES})
 target_include_directories(bench_dock PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src ${SA_OBS_INCLUDE_DIR})
 target_compile_definitions(bench_dock PRIVATE SA_QT_PLUGIN_PATH="${SA_QT_PLUGIN_DIR}")
 target_link_libraries(bench_dock PRIVATE Qt6::Widgets)
@@ -76,12 +68,7 @@ set_property(TARGET bench_dock PROPERTY AUTOMOC ON)
 
 # 打磨稿量具：把真的 tree_dock.cpp 装进真的 Qt 离屏渲染（假的 OBS 符号在 fake_obs.cpp）。
 # 同样不是回归测试，不进 ctest，不进构建产物。
-add_executable(
-  dock_render
-  EXCLUDE_FROM_ALL
-  dock_render.cpp
-  ${DOCK_SOURCES}
-)
+add_executable(dock_render EXCLUDE_FROM_ALL dock_render.cpp ${DOCK_SOURCES})
 target_include_directories(dock_render PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src ${SA_OBS_INCLUDE_DIR})
 target_link_libraries(dock_render PRIVATE Qt6::Widgets)
 set_property(TARGET dock_render PROPERTY AUTOMOC ON)

@@ -565,7 +565,8 @@ TreeDock::TreeDock()
 			if (QMessageBox::question(
 				    this, QString::fromUtf8(obs_module_text("SceneAnchor.Menu.RemoveScene")),
 				    QString::fromUtf8(obs_module_text("SceneAnchor.ConfirmRemove")).arg(it->text())) ==
-			    QMessageBox::Yes && generation == bb->generation())
+				    QMessageBox::Yes &&
+			    generation == bb->generation())
 				bb->removeSceneWithUndo(uuid);
 		}
 	});
@@ -587,7 +588,9 @@ void TreeDock::bindCollection()
 			sync->start(0);
 	});
 	connect(sync, &QTimer::timeout, this, &TreeDock::rebuild);
-	connect(b, &ObsBridge::sceneRenamed, collection_, [this](const QString &id) { onSceneRenamed(id); }, Qt::QueuedConnection);
+	connect(
+		b, &ObsBridge::sceneRenamed, collection_, [this](const QString &id) { onSceneRenamed(id); },
+		Qt::QueuedConnection);
 	connect(b, &ObsBridge::sceneStateChanged, collection_, [this] { onSceneStateChanged(); });
 }
 
@@ -826,7 +829,8 @@ void TreeDock::rebuild()
 		// 只有文件夹会出现「落入」指示框，所以拖的时候仍分得清，未做额外补偿。
 		if (!icons && !item->icon().isNull())
 			item->setData({}, Qt::DecorationRole);
-		if (r.kind != RowPlan::Header && (icons || !tagText.isValid()) && item->data(Qt::ForegroundRole).isValid())
+		if (r.kind != RowPlan::Header && (icons || !tagText.isValid()) &&
+		    item->data(Qt::ForegroundRole).isValid())
 			item->setData({}, Qt::ForegroundRole);
 		if (r.kind == RowPlan::Header) {
 			// 表头不染色、不给图标：它是段落标题，不是可切换的东西。用调色板的
@@ -954,7 +958,8 @@ void TreeDock::restoreExpansion()
 		for (auto *item : std::as_const(items_)) {
 			if (item->data(RoleKind).toInt() != RowPlan::Folder)
 				continue;
-			const auto *node = ObsBridge::get()->store.nodeAt(item->data(RoleCanvas).toString(), pathOfItem(item));
+			const auto *node =
+				ObsBridge::get()->store.nodeAt(item->data(RoleCanvas).toString(), pathOfItem(item));
 			if (node && item->data(RoleKey).toString() == node->key())
 				view_->setExpanded(proxy_->mapFromSource(item->index()), node->expanded);
 		}

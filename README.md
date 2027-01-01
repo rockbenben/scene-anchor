@@ -55,7 +55,7 @@ Existing scene-tree plugins ([DigitOtter/obs_scene_tree_view](https://github.com
 
 Grab your platform's file from [Releases](https://github.com/rockbenben/scene-anchor/releases): **Windows** an `.exe` installer (or a `.zip`), **macOS** a `.pkg` installer, **Linux** a `.deb` (`sudo apt install ./scene-anchor-*.deb`).
 
-**This release (2.0.0) requires OBS 33+.** OBS 32 users should stay on 1.0.1; 2.0.0 moves to OBS 33's plugin layout.
+**OBS Studio 33+ required (since 2.0.0).** OBS 32 users should stay on 1.0.1; 2.0.0 and newer use OBS 33's plugin layout.
 
 **Windows: run the `.exe` and you're done.** It defaults to `C:\ProgramData\obs-studio\plugins\` — the machine-wide plugin directory OBS 33 reads for a normal install, and the one an OBS update won't wipe. For a **portable** OBS, point the installer at the folder containing `bin\64bit\obs64.exe`; it will install to `<OBS>\plugins\scene-anchor\` instead. The two layouts are chosen from the folder you pick, and switching between them removes the old copy so OBS never loads the plugin twice. Both targets are machine-wide, so it asks for administrator rights once. It shows up under Settings → Apps if you ever want it gone. The installer is not code-signed, so Windows SmartScreen will say *"Windows protected your PC"* — click **More info → Run anyway**.
 
@@ -100,7 +100,7 @@ Restart OBS after any of these.
 
 Bugs go to [GitHub Issues](https://github.com/rockbenben/scene-anchor/issues). Four things make a report actionable:
 
-- **OBS version, platform, and plugin version.** The plugin prints the last one when it loads: `[scene-anchor] plugin loaded successfully (version 2.0.0)`.
+- **OBS version, platform, and plugin version.** The plugin prints the last one when it loads: `[scene-anchor] plugin loaded successfully (version 2.1.0)`.
 - **The log from that session.** Help → Log Files → Upload Current Log File gives a shareable link; every line this plugin writes is prefixed `[scene-anchor]`.
 - **What you did, what you expected, what happened** — and whether undo or redo was involved, because that is where this plugin's riskiest code paths are.
 - **If folders went missing, attach the scene collection itself** (Scene Collection → Export Scene Collection). The tree is stored inside that file, so it is the evidence; a lost-folders report without it usually can't be diagnosed.
@@ -165,6 +165,10 @@ SA_STRESS=1 ./build_tests/test_dock_ui
 [`docs/design.md`](docs/design.md) is the design spec: why the tree is stored inside the collection JSON, why nothing touches OBS's private Qt internals, how the undo model works, and which tradeoffs were made deliberately — including the ones this README only states as facts, such as the icons toggle covering folders and the chevron being painted rather than left to Qt. Source comments cite its sections (`spec §2`, `spec §4`) rather than repeating the reasoning.
 
 [`docs/pre-release-checklist.md`](docs/pre-release-checklist.md) is the manual verification pass, with the measurements each item produced. Run it before shipping a binary — especially after touching the delete, undo or drag paths, which is where its only real defect was caught.
+
+## AI assistance
+
+AI coding tools were used during development to assist with C++/Qt implementation, test scaffolding, documentation, and drafting non-Chinese/English locale files. Product design, OBS public-API constraints, automated unit/UI test verification, and manual testing on OBS 33 (Windows x64) are directed and reviewed by the author.
 
 ## About the 365 Open Source Plan
 

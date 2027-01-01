@@ -74,7 +74,8 @@ static bool matchesProjection(QStandardItem *parent, const std::vector<RowPlan> 
 		if (r.depth != depth || item->text() != r.name || item->data(RoleKind).toInt() != r.kind ||
 		    item->data(RoleUuid).toString() != r.uuid || item->data(RolePath).toList() != path ||
 		    item->data(RoleCanvas).toString() != r.canvas || item->data(RoleColor).toString() != r.color ||
-		    item->data(RolePlaced).toBool() != r.placed || item->data(RoleHasKids).toBool() != (item->rowCount() > 0) ||
+		    item->data(RolePlaced).toBool() != r.placed ||
+		    item->data(RoleHasKids).toBool() != (item->rowCount() > 0) ||
 		    (r.kind != RowPlan::Header && item->toolTip() != r.name) ||
 		    !matchesProjection(item, plan, pos, depth + 1))
 			return false;
@@ -145,7 +146,7 @@ static void checkDrag(TreeDock &dock, AnchorModel &model)
 	CHECK(store.findScene(g_canvas, "s3") == NodePath({0, 0, 1}));
 	for (const auto &snapshot : {nestedBefore, nestedAfter}) {
 		CHECK(store.fromJson(snapshot));
-		emit ObsBridge::get()->needsRebuild();
+		emit ObsBridge::get() -> needsRebuild();
 		QCoreApplication::processEvents();
 		CHECK(store.toJson() == snapshot);
 		const auto plan = planProjection(store, ObsBridge::get()->liveCanvases(),
@@ -188,11 +189,21 @@ static void replay(TreeDock &dock, AnchorModel &model, int seed, int steps)
 		else {
 			const auto &path = placed[rng.bounded(int(placed.size()))];
 			switch (op) {
-			case 4: store.removeNode(g_canvas, path); break;
-			case 5: store.dissolveFolder(g_canvas, path); break;
-			case 6: store.setColor(g_canvas, path, index % 2 ? "#ff2255" : ""); break;
-			case 7: store.renameFolder(g_canvas, path, QString::number(step)); break;
-			default: store.moveNodes(g_canvas, {path}, dest, index); break;
+			case 4:
+				store.removeNode(g_canvas, path);
+				break;
+			case 5:
+				store.dissolveFolder(g_canvas, path);
+				break;
+			case 6:
+				store.setColor(g_canvas, path, index % 2 ? "#ff2255" : "");
+				break;
+			case 7:
+				store.renameFolder(g_canvas, path, QString::number(step));
+				break;
+			default:
+				store.moveNodes(g_canvas, {path}, dest, index);
+				break;
 			}
 		}
 		const auto json = store.toJson();

@@ -13,11 +13,11 @@
 struct TreeNode {
 	enum Type { Folder, Scene };
 	Type type = Folder;
-	QString name;  // Folder：文件夹名。Scene：持久化的场景名，仅作 uuid 失效时的回退解析器（见 resolveAndPrune）
-	QString uuid;  // Scene 专用
+	QString name;     // Folder：文件夹名。Scene：持久化的场景名，仅作 uuid 失效时的回退解析器（见 resolveAndPrune）
+	QString uuid;     // Scene 专用
 	QString folderId; // 仅运行时使用，随文件夹移动，不写入集合 JSON
 	QString key() const { return type == Folder ? folderId : uuid; }
-	QString color; // "" 或 "#rrggbb"
+	QString color;                                   // "" 或 "#rrggbb"
 	bool expanded = true;                            // Folder 专用
 	std::vector<std::unique_ptr<TreeNode>> children; // Folder 专用
 };

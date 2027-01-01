@@ -174,7 +174,8 @@ void TreeDock::onContextMenu(const QPoint &pos)
 			if (QMessageBox::question(
 				    this, QString::fromUtf8(obs_module_text("SceneAnchor.Menu.RemoveScene")),
 				    QString::fromUtf8(obs_module_text("SceneAnchor.ConfirmRemove")).arg(sceneName)) ==
-			    QMessageBox::Yes && generation == b->generation())
+				    QMessageBox::Yes &&
+			    generation == b->generation())
 				b->removeSceneWithUndo(uuid);
 		});
 		menu.addSeparator();
@@ -249,7 +250,8 @@ void TreeDock::onContextMenu(const QPoint &pos)
 		if (const auto settings = ObsCompat::sceneSettings(uuid)) {
 			QMenu *tm =
 				menu.addMenu(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.TransitionOverride")));
-			auto addTr = [tm, uuid, cur = settings->transition, this](const QString &label, const QString &value) {
+			auto addTr = [tm, uuid, cur = settings->transition, this](const QString &label,
+										  const QString &value) {
 				QAction *a = tm->addAction(label);
 				a->setCheckable(true);
 				a->setChecked(value == cur);
@@ -269,7 +271,8 @@ void TreeDock::onContextMenu(const QPoint &pos)
 			spin->setSingleStep(50);
 			spin->setSuffix(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.DurationSuffix")));
 			spin->setValue(settings->durationMs);
-			connect(spin, &QSpinBox::valueChanged, collection_, [uuid](int ms) { ObsCompat::setDuration(uuid, ms); });
+			connect(spin, &QSpinBox::valueChanged, collection_,
+				[uuid](int ms) { ObsCompat::setDuration(uuid, ms); });
 			auto *wa = new QWidgetAction(tm);
 			// 裸数字框没人知道它是干什么的（实测这一项的文本是空串）。
 			// 包一层「标签 + 框」，标签走 locale。
@@ -290,13 +293,16 @@ void TreeDock::onContextMenu(const QPoint &pos)
 				menu.addAction(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.ShowInMultiview")));
 			mv->setCheckable(true);
 			mv->setChecked(settings->showInMultiview);
-			connect(mv, &QAction::triggered, collection_, [uuid](bool on) { ObsCompat::setShowInMultiview(uuid, on); });
+			connect(mv, &QAction::triggered, collection_,
+				[uuid](bool on) { ObsCompat::setShowInMultiview(uuid, on); });
 		}
 		menu.addSeparator();
 		addColorMenu(it);
 	} else if (kind == RowPlan::Folder) {
 		const QString cv = it->data(RoleCanvas).toString();
-		auto currentPath = [folderPath, cv, key = it->data(RoleKey).toString()] { return folderPath(cv, key); };
+		auto currentPath = [folderPath, cv, key = it->data(RoleKey).toString()] {
+			return folderPath(cv, key);
+		};
 		QAction *addSub = menu.addAction(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.AddSubfolder")));
 		addSub->setEnabled(canCreate);
 		if (!canCreate)

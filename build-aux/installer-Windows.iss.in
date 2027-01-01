@@ -80,7 +80,7 @@ Source: "{#PackageDir}\portable\*"; DestDir: "{app}"; Excludes: "*.pdb"; \
 [Messages]
 ; 装完看不到面板是这个插件第一位的支持问题（README 里也单开了一段）。安装包是唯一
 ; 保证用户会看到的一屏，把这句放在这里，比指望他去读 README 可靠。
-en.FinishedLabel=Setup has installed [name] on your computer.%n%nThe dock is hidden until you turn it on: start OBS Studio and tick View -> Docks -> SceneAnchor.
+en.FinishedLabel=Setup has installed [name] on your computer.%n%nThe dock is hidden until you turn it on: start OBS Studio and open Docks -> SceneAnchor on the menu bar.
 
 [Code]
 const
