@@ -519,6 +519,9 @@ static QString uniqueSceneName(const QString &base)
 
 void ObsBridge::createSceneInFolder(const QString &canvas, const NodePath &folder)
 {
+	// 输入框会启动嵌套事件循环，返回后原路径可能已经属于另一个文件夹。
+	const auto *target = store.nodeAt(canvas, folder);
+	const QString folderId = target ? target->folderId : QString();
 	bool ok = false;
 	const QString entered = QInputDialog::getText(static_cast<QWidget *>(dock),
 						      QString::fromUtf8(obs_module_text("SceneAnchor.AddScene")),
@@ -527,6 +530,11 @@ void ObsBridge::createSceneInFolder(const QString &canvas, const NodePath &folde
 						      QString::fromUtf8(obs_module_text("SceneAnchor.NewScene")), &ok);
 	if (!ok || entered.trimmed().isEmpty())
 		return;
+	if (!folder.empty()) {
+		const auto *current = store.nodeAt(canvas, folder);
+		if (!current || folderId.isEmpty() || current->folderId != folderId)
+			return;
+	}
 	const QString name = uniqueSceneName(entered.trimmed());
 
 	{

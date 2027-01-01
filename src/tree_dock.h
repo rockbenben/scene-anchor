@@ -35,7 +35,7 @@ class AnchorModel : public QStandardItemModel {
 	Q_OBJECT
 public:
 	using QStandardItemModel::QStandardItemModel;
-	// mime 格式 application/x-scene-anchor：JSON 数组 [{"canvas":..,"placed":bool,"path":[..],"uuid":..}]，视图序（文档序，非选择序）
+	// application/x-scene-anchor 按文档序记录 canvas、placed、path、uuid 和 key，落下时按 key 校验身份。
 	QStringList mimeTypes() const override;
 	QMimeData *mimeData(const QModelIndexList &indexes) const override;
 	bool canDropMimeData(const QMimeData *data, Qt::DropAction action, int row, int column,

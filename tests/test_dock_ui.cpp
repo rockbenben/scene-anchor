@@ -15,6 +15,8 @@
 #include <QEventLoop>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMimeData>
+#include <QMenu>
 #include <QModelIndex>
 #include <QRandomGenerator>
 #include <QSortFilterProxyModel>
@@ -78,6 +80,53 @@ static bool matchesProjection(QStandardItem *parent, const std::vector<RowPlan> 
 	return true;
 }
 
+static void checkDrag(TreeDock &dock, AnchorModel &model)
+{
+	auto &store = ObsBridge::get()->store;
+	store.clear();
+	CHECK(store.insertFolder(g_canvas, {}, 0, "From"));
+	CHECK(store.insertFolder(g_canvas, {}, 1, "To"));
+	CHECK(store.placeScene(g_canvas, "s1", {0}, 0));
+	CHECK(store.placeScene(g_canvas, "s2", {0}, 1));
+	dock.rebuild();
+	const QString before = store.toJson();
+	auto *from = model.item(0);
+	std::unique_ptr<QMimeData> drag(model.mimeData({from->child(1)->index(), from->child(0)->index()}));
+	model.dropMimeData(drag.get(), Qt::MoveAction, -1, 0, model.index(1, 0));
+	QCoreApplication::processEvents();
+	const QString after = store.toJson();
+	CHECK(model.item(0)->rowCount() == 0);
+	CHECK(model.item(1)->rowCount() == 2);
+	CHECK(store.findScene(g_canvas, "s1") == NodePath({1, 0}));
+	CHECK(store.findScene(g_canvas, "s2") == NodePath({1, 1}));
+	CHECK(store.fromJson(before));
+	dock.rebuild();
+	CHECK(model.item(0)->rowCount() == 2 && model.item(1)->rowCount() == 0);
+	CHECK(store.fromJson(after));
+	dock.rebuild();
+	CHECK(model.item(0)->rowCount() == 0 && model.item(1)->rowCount() == 2);
+
+	// 目标在选中的文件夹内时，整个多选拖拽都应取消，不能只移动未归类项。
+	std::unique_ptr<QMimeData> mixed(model.mimeData({model.index(1, 0), model.index(3, 0)}));
+	model.dropMimeData(mixed.get(), Qt::MoveAction, -1, 0, model.index(1, 0));
+	CHECK(store.toJson() == after);
+
+	// 拖拽中撤销或重排，原路径已经指向另一个文件夹，不能把替身拖走。
+	std::unique_ptr<QMimeData> stale(model.mimeData({model.index(0, 0)}));
+	CHECK(store.moveNodes(g_canvas, {{0}}, {}, 2));
+	dock.rebuild();
+	const QString reordered = store.toJson();
+	model.dropMimeData(stale.get(), Qt::MoveAction, -1, 0, {});
+	CHECK(store.toJson() == reordered);
+
+	// 合法混合多选仍按文档序落入空文件夹。
+	std::unique_ptr<QMimeData> valid(model.mimeData({model.index(3, 0), model.item(0)->child(0)->index()}));
+	model.dropMimeData(valid.get(), Qt::MoveAction, -1, 0, model.index(1, 0));
+	QCoreApplication::processEvents();
+	CHECK(store.findScene(g_canvas, "s1") == NodePath({1, 0}));
+	CHECK(store.findScene(g_canvas, "s3") == NodePath({1, 1}));
+}
+
 static void replay(TreeDock &dock, AnchorModel &model, int seed, int steps)
 {
 	auto *bridge = ObsBridge::get();
@@ -131,6 +180,64 @@ static void replay(TreeDock &dock, AnchorModel &model, int seed, int steps)
 			return;
 		}
 	}
+}
+
+// QMenu::exec 允许 OBS 在动作触发前修改集合。检查真正的菜单回调，而非直接调用 store。
+static void testMenus(TreeDock &dock, QTreeView *view)
+{
+	auto *bridge = ObsBridge::get();
+	auto &store = bridge->store;
+	store.clear();
+	CHECK(store.insertFolder(g_canvas, {}, 0, "Target"));
+	auto trigger = [&](const QString &row, const char *key, auto duringMenu) {
+		dock.rebuild();
+		QCoreApplication::processEvents();
+		const auto idx = findRow(view, row);
+		CHECK(idx.isValid());
+		bool invoked = false;
+		QTimer::singleShot(0, &dock, [&] {
+			auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+			if (!menu)
+				return;
+			for (auto *action : menu->findChildren<QAction *>()) {
+				if (action->text() != QString::fromUtf8(obs_module_text(key)))
+					continue;
+				duringMenu();
+				action->trigger();
+				invoked = true;
+				break;
+			}
+			menu->close();
+		});
+		view->customContextMenuRequested(view->visualRect(idx).center());
+		CHECK(invoked);
+		QCoreApplication::processEvents();
+	};
+	trigger("Target", "SceneAnchor.Menu.RemoveFolder", [&] {
+		CHECK(store.removeNode(g_canvas, {0}));
+		CHECK(store.insertFolder(g_canvas, {}, 0, "Replacement"));
+		dock.rebuild();
+	});
+	CHECK(store.nodeAt(g_canvas, {0}) && store.nodeAt(g_canvas, {0})->name == "Replacement");
+	g_log.clear();
+	trigger("Alpha", "SceneAnchor.Menu.WindowProjector", [&] {
+		g_scenes.back().name = "Changed";
+		emit bridge->sceneRenamed("s1");
+	});
+	CHECK(g_log.filter("name=Changed").size() == 1);
+	g_scenes.back().name = "Alpha";
+	store.clear();
+	CHECK(store.insertFolder(g_canvas, {}, 0, "Original"));
+	trigger("Original", "SceneAnchor.Color.Red", [&] {
+		CHECK(store.insertFolder(g_canvas, {}, 0, "Sibling"));
+		dock.rebuild();
+	});
+	CHECK(store.nodeAt(g_canvas, {0})->color.isEmpty());
+	CHECK(store.nodeAt(g_canvas, {1})->color == "#d13438");
+	trigger("Original", "SceneAnchor.Menu.Dissolve", [] {});
+	CHECK(store.nodeAt(g_canvas, {0})->name == "Sibling" && !store.nodeAt(g_canvas, {1}));
+	trigger("Sibling", "SceneAnchor.Menu.RemoveFolder", [] {});
+	CHECK(!store.nodeAt(g_canvas, {0}));
 }
 
 int main(int argc, char **argv)
@@ -391,7 +498,11 @@ int main(int argc, char **argv)
 	QCoreApplication::processEvents();
 	CHECK(!findRow(view, "Alpha").isValid());
 	g_scenes.push_back({"s1", "Alpha"});
+	testMenus(dock, view);
+	bridge->store.clear();
+	dock.rebuild();
 
+	checkDrag(dock, *model);
 	const bool stress = qEnvironmentVariableIsSet("SA_STRESS");
 	if (stress)
 		dock.hide();

@@ -238,6 +238,7 @@ QMimeData *AnchorModel::mimeData(const QModelIndexList &indexes) const
 		const int kind = it->data(RoleKind).toInt();
 		QJsonObject o;
 		o["canvas"] = it->data(RoleCanvas).toString();
+		o["key"] = it->data(RoleKey).toString();
 		o["placed"] = it->data(RolePlaced).toBool() || kind == RowPlan::Folder;
 		o["uuid"] = it->data(RoleUuid).toString();
 		QJsonArray p;
@@ -371,9 +372,13 @@ bool AnchorModel::dropMimeData(const QMimeData *data, Qt::DropAction, int row, i
 	QStandardItem *container = parent.isValid() ? itemFromIndex(parent) : nullptr;
 	if (parent.isValid()) {
 		canvas = container->data(RoleCanvas).toString();
-		if (container->data(RoleKind).toInt() == RowPlan::Folder)
+		if (container->data(RoleKind).toInt() == RowPlan::Folder) {
 			for (const QVariant &v : container->data(RolePath).toList())
 				destFolder.push_back(v.toInt());
+			const auto *dest = b->store.nodeAt(canvas, destFolder);
+			if (!dest || dest->key() != container->data(RoleKey).toString())
+				return false;
+		}
 		// header → destFolder 留空 = 根
 	} else {
 		// 视口空白（多 canvas 时 header 恒是顶层行，这条路径基本只有单 canvas 才可能命中）：根，
@@ -430,9 +435,16 @@ bool AnchorModel::dropMimeData(const QMimeData *data, Qt::DropAction, int row, i
 				NodePath p;
 				for (const auto pv : o["path"].toArray())
 					p.push_back(pv.toInt());
+				// QDrag 的嵌套事件循环里可能发生撤销或重排，旧路径不能代表原对象。
+				const auto *source = b->store.nodeAt(canvas, p);
+				if (!source || source->key() != o["key"].toString())
+					return false;
 				paths.push_back(std::move(p));
 			} else {
-				unplaced.push_back(o["uuid"].toString());
+				const QString uuid = o["uuid"].toString();
+				if (b->store.findScene(canvas, uuid) || b->sceneNameIfMainCanvas(uuid).isEmpty())
+					return false;
+				unplaced.push_back(uuid);
 			}
 		}
 		// 已放置项与未归类项必须串接在同一个插入点上。moveNodes 会自行下调插入点（同父且在
@@ -440,12 +452,9 @@ bool AnchorModel::dropMimeData(const QMimeData *data, Qt::DropAction, int row, i
 		// 推算会错位（反例：F=[A,B]，多选 F 内的 A 与未归类 S 拖到"B 之前"，S 会落到 B 之后，R-19）。
 		int base = destIndex, moved = 0;
 		if (!paths.empty()) {
-			int at = destIndex, n = 0;
-			if (b->store.moveNodes(canvas, paths, destFolder, destIndex, &at, &n)) {
-				any = true;
-				base = at;
-				moved = n;
-			}
+			if (!b->store.moveNodes(canvas, paths, destFolder, destIndex, &base, &moved))
+				return false; // 无效落点取消整次拖拽，不能只移动未归类项
+			any = true;
 		}
 		int off = moved;
 		for (const QString &u : unplaced)
@@ -885,12 +894,12 @@ TreeDock::TreeDock()
 			bb->applyTreeOp(obs_module_text("SceneAnchor.Undo.RemoveFolder"),
 					[&] { return bb->store.removeNode(cv, p); });
 		} else if (kind == RowPlan::Scene) {
-			// Task 9 留空处（J-6），本任务补上：与右键菜单的删除走同一条确认+undo 路径。
+			const QString uuid = it->data(RoleUuid).toString();
 			if (QMessageBox::question(
 				    this, QString::fromUtf8(obs_module_text("SceneAnchor.Menu.RemoveScene")),
 				    QString::fromUtf8(obs_module_text("SceneAnchor.ConfirmRemove")).arg(it->text())) ==
 			    QMessageBox::Yes)
-				bb->removeSceneWithUndo(it->data(RoleUuid).toString());
+				bb->removeSceneWithUndo(uuid);
 		}
 	});
 
@@ -1575,6 +1584,17 @@ void TreeDock::refreshMru()
 void TreeDock::onContextMenu(const QPoint &pos)
 {
 	auto *b = ObsBridge::get();
+	// 菜单和颜色对话框会运行嵌套事件循环。同步尚未执行时，行路径也可能已过期。
+	auto folderPath = [this, b](const QString &cv, const QString &key) -> std::optional<NodePath> {
+		auto *row = items_.value(key);
+		if (!row)
+			return {};
+		auto path = pathOfItem(row);
+		const auto *node = b->store.nodeAt(cv, path);
+		if (!node || node->key() != key)
+			return {};
+		return path;
+	};
 	QMenu menu(this);
 	// 菜单里好几项靠 tooltip 说明后果（删除场景可撤销、粘贴滤镜要先复制、选中即切换会真切画面、
 	// 解散与删除文件夹的差别）。QMenu 默认不显示 action tooltip——只在文件夹分支打开过，
@@ -1588,26 +1608,20 @@ void TreeDock::onContextMenu(const QPoint &pos)
 
 	auto addColorMenu = [&](QStandardItem *target) {
 		QMenu *cm = menu.addMenu(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.Color")));
-		// fix round 1 Important：target 只在这里（菜单构建时，同步）解引用一次，取出纯值。
-		// apply 的点击回调不再持有 target 本身——exec() 期间若树被外部事件重建，target 会悬空。
 		const QString cv = target->data(RoleCanvas).toString();
-		const NodePath basePath = pathOfItem(target);
+		const QString key = target->data(RoleKey).toString();
 		const QString uuid = target->data(RoleUuid).toString();
-		const bool isUnplacedScene = target->data(RoleKind).toInt() == RowPlan::Scene &&
-					     !target->data(RolePlaced).toBool();
-		auto apply = [this, b, cv, basePath, uuid, isUnplacedScene](const QString &color) {
-			// 未归类场景着色 → 先落位根末尾（进 store）
-			NodePath p = basePath;
+		auto apply = [folderPath, b, cv, key, uuid](const QString &color) {
+			if (!uuid.isEmpty() && b->sceneNameIfMainCanvas(uuid).isEmpty())
+				return;
 			b->applyTreeOp(obs_module_text("SceneAnchor.Undo.Color"), [&] {
-				if (isUnplacedScene) {
+				auto path = uuid.isEmpty() ? folderPath(cv, key) : b->store.findScene(cv, uuid);
+				if (!path && !uuid.isEmpty()) {
 					if (!b->store.placeScene(cv, uuid, {}, INT_MAX))
 						return false;
-					auto found = b->store.findScene(cv, uuid);
-					if (!found)
-						return false;
-					p = *found;
+					path = b->store.findScene(cv, uuid);
 				}
-				return b->store.setColor(cv, p, color);
+				return path && b->store.setColor(cv, *path, color);
 			});
 		};
 		// 菜单项此前直接显示十六进制码（"#d13438"），对用户毫无意义；改用颜色名。
@@ -1699,16 +1713,15 @@ void TreeDock::onContextMenu(const QPoint &pos)
 		menu.addSeparator();
 
 		// 画面：投影（窗口 + 各显示器）与截屏。两个投影项合成一个子菜单，主菜单再少一行。
-		// 投影按名字开，不区分主/副画布（obs_frontend_open_projector 只按名字找，无画布语义）
-		obs_source_t *src = obs_get_source_by_uuid(uuid.toUtf8().constData());
-		const QString srcName = src ? QString::fromUtf8(obs_source_get_name(src)) : QString();
-		if (src)
-			obs_source_release(src);
+		auto project = [b, uuid](int monitor) {
+			const auto name = b->sceneNameIfMainCanvas(uuid);
+			if (!name.isEmpty())
+				obs_frontend_open_projector("Scene", monitor, nullptr, name.toUtf8().constData());
+		};
 		QMenu *pm = menu.addMenu(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.Projector")));
 		QAction *winProj =
 			pm->addAction(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.WindowProjector")));
-		connect(winProj, &QAction::triggered, this,
-			[srcName] { obs_frontend_open_projector("Scene", -1, nullptr, srcName.toUtf8().constData()); });
+		connect(winProj, &QAction::triggered, this, [project] { project(-1); });
 		QMenu *fsProj = pm->addMenu(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.FullscreenProjector")));
 		const auto screens = QGuiApplication::screens();
 		for (int i = 0; i < screens.size(); ++i) {
@@ -1734,9 +1747,7 @@ void TreeDock::onContextMenu(const QPoint &pos)
 					.arg(label)
 					.arg(px.width())
 					.arg(px.height()));
-			connect(a, &QAction::triggered, this, [srcName, i] {
-				obs_frontend_open_projector("Scene", i, nullptr, srcName.toUtf8().constData());
-			});
+			connect(a, &QAction::triggered, this, [project, i] { project(i); });
 		}
 		QAction *shot = menu.addAction(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.Screenshot")));
 		connect(shot, &QAction::triggered, this, [uuid] {
@@ -1833,22 +1844,24 @@ void TreeDock::onContextMenu(const QPoint &pos)
 		addColorMenu(it);
 	} else if (kind == RowPlan::Folder) {
 		const QString cv = it->data(RoleCanvas).toString();
-		const NodePath p = pathOfItem(it);
+		auto currentPath = [folderPath, cv, key = it->data(RoleKey).toString()] { return folderPath(cv, key); };
 		QAction *addSub = menu.addAction(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.AddSubfolder")));
 		addSub->setEnabled(canCreate);
 		if (!canCreate)
 			addSub->setToolTip(createBlockedTip);
-		connect(addSub, &QAction::triggered, this, [this, cv, p] { addFolder(cv, p, INT_MAX); });
+		connect(addSub, &QAction::triggered, this, [this, cv, currentPath] {
+			if (auto p = currentPath())
+				addFolder(cv, *p, INT_MAX);
+		});
 		// 底部 ＋ 按钮在选中文件夹时就是「建到这个文件夹里」，菜单里却没有这条路——
 		// 同一能力两套入口形状，鼠标用户从菜单进不来。补上，走同一个 createSceneInFolder。
 		QAction *addSc = menu.addAction(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.AddSceneHere")));
 		addSc->setEnabled(canCreate);
 		if (!canCreate)
 			addSc->setToolTip(createBlockedTip);
-		connect(addSc, &QAction::triggered, this, [this, b, cv, p] {
-			if (!search_->text().isEmpty())
-				return;
-			b->createSceneInFolder(cv, p);
+		connect(addSc, &QAction::triggered, this, [this, b, cv, currentPath] {
+			if (auto p = currentPath(); p && search_->text().isEmpty())
+				b->createSceneInFolder(cv, *p);
 		});
 		// fix round 1 Important：同场景分支，不捕获 pi，按文件夹身份在点击时重新定位。
 		// 键盘手势此前在界面上零可见性：F2 改名实现了但没有任何地方说。用 \t 把键位
@@ -1865,15 +1878,17 @@ void TreeDock::onContextMenu(const QPoint &pos)
 		// 差别要到有嵌套子文件夹时才显现。菜单项本身说不清，挂 tooltip 说明后果。
 		QAction *diss = menu.addAction(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.Dissolve")));
 		diss->setToolTip(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.DissolveTip")));
-		connect(diss, &QAction::triggered, this, [b, cv, p] {
-			b->applyTreeOp(obs_module_text("SceneAnchor.Undo.Dissolve"),
-				       [&] { return b->store.dissolveFolder(cv, p); });
+		connect(diss, &QAction::triggered, this, [b, cv, currentPath] {
+			if (auto p = currentPath())
+				b->applyTreeOp(obs_module_text("SceneAnchor.Undo.Dissolve"),
+					       [&] { return b->store.dissolveFolder(cv, *p); });
 		});
 		QAction *rm = menu.addAction(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.RemoveFolder")));
 		rm->setToolTip(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.RemoveFolderTip")));
-		connect(rm, &QAction::triggered, this, [b, cv, p] {
-			b->applyTreeOp(obs_module_text("SceneAnchor.Undo.RemoveFolder"),
-				       [&] { return b->store.removeNode(cv, p); });
+		connect(rm, &QAction::triggered, this, [b, cv, currentPath] {
+			if (auto p = currentPath())
+				b->applyTreeOp(obs_module_text("SceneAnchor.Undo.RemoveFolder"),
+					       [&] { return b->store.removeNode(cv, *p); });
 		});
 		menu.addSeparator();
 		addColorMenu(it);
