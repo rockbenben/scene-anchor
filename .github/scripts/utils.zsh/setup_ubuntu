@@ -47,12 +47,17 @@ if (( ! (${skips[(Ie)all]} + ${skips[(Ie)deps]}) )) {
     "https://ppa.launchpadcontent.net/obsproject/obs-studio/ubuntu/dists/${ubuntu_codename}/main/binary-amd64/Packages.gz" \
     | gzip -dc > ${obs_packages}
   obs_filename="$(awk -v version="${obs_version}" '
-    /^Package:/ { pkg = ($2 == "obs-studio") }
+    BEGIN { split(version, parts, "."); major = parts[1] "." }
+    /^Package:/ { pkg = ($2 == "obs-studio"); ver = "" }
     pkg && /^Version:/ { ver = $2 }
-    pkg && /^Filename:/ { if (ver == version || index(ver, version "-") == 1) { print $2; exit } }
+    pkg && /^Filename:/ {
+      if (ver == version || index(ver, version "-") == 1) { exact = $2; exit }
+      if (fallback == "" && index(ver, major) == 1) { fallback = $2 }
+    }
+    END { print (exact != "" ? exact : fallback) }
   ' ${obs_packages})"
   if [[ -z ${obs_filename} ]]; then
-    log_error "OBS ${obs_version} not found in the OBS PPA Packages index"
+    log_error "OBS ${obs_version} (or same major series) not found in the OBS PPA Packages index"
     return 2
   fi
   obs_url="https://ppa.launchpadcontent.net/obsproject/obs-studio/ubuntu/${obs_filename}"
