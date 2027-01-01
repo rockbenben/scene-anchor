@@ -193,7 +193,7 @@ obs-plugintemplate 官方模板。发行产物实测为：Windows x64 `.zip` / m
 | 字段 | 值 |
 |---|---|
 | GitHub description | `OBS scene folders that survive collection copies and renames ｜ OBS 场景文件夹，复制改名集合都不丢` |
-| homepage | `https://obsproject.com/forum/resources/sceneanchor.2666/`（论坛资源页） |
+| homepage | 留空（原 OBS 论坛资源页已失效，重新提交通过后再填） |
 | topics | `obs-studio` `obs-plugin` `scene-organizer` `scene-tree` `folders` `streaming` `windows` `macos` `linux` |
 | 社交预览图 | `assets/social-card.png`（1280×640），Settings → Social preview 上传 |
 | 论坛资源页标题 | `SceneAnchor — Scene Folder Tree with Search & Colors` |

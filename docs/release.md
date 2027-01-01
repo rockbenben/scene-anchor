@@ -30,7 +30,7 @@
    单测失败时不会创建 release。
 7. 检查 draft 的产物与 `CHECKSUMS.txt`，用下面的模板补中英双语说明，再发布。
    draft 初始正文只有校验和；在它上面加说明，不要删掉校验和块。
-8. 发布后更新 OBS 论坛资源页的版本、下载链接与兼容范围；同时确认 GitHub description
+8. 如有可用的 OBS 论坛资源页，发布后更新版本、下载链接与兼容范围；同时确认 GitHub description
    和社交预览图不再写 OBS 32。社交预览图没有 API，只能在 Settings → Social preview 手动上传。
 
 ## 发布产物
@@ -104,9 +104,8 @@ Windows 安装包会清掉 1.0.x 的旧文件（ProgramData 下的 `...\scene-an
 ## OBS 插件发布渠道
 
 - **GitHub Releases 是唯一权威下载源。** CI 自动建 draft，人工发布。
-- **OBS 论坛 Resources 是官方的发现入口。** 本项目已有资源页
-  <https://obsproject.com/forum/resources/sceneanchor.2666/>；新版本发布后更新版本号、
-  下载链接、兼容范围与更新说明。
+- **OBS 论坛 Resources 是官方的发现入口。** 原资源页已不可用，待重新提交通过后再补回链接；
+  新版本发布后同步更新版本号、下载链接、兼容范围与更新说明。
 - **没有应用商店式提交。** `obsproject.com/plugins` 已不存在；OBS 33 的插件管理器只管理
   本机已安装插件，没有第三方仓库或提交 API。不要等待「上架」再发布。
 - winget / AUR / Flathub 属于额外分发渠道，不是官方渠道；要做另开任务，不混进 Release 流程。
