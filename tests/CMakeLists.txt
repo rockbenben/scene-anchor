@@ -31,20 +31,28 @@ target_link_libraries(test_tree_store PRIVATE Qt6::Core Qt6::Gui)
 add_executable(ux_probe EXCLUDE_FROM_ALL ux_probe.cpp)
 target_link_libraries(ux_probe PRIVATE Qt6::Widgets)
 
-# 最小 UI 回归：真的 TreeDock + fake_obs，离屏验证搜索状态、提示显隐、
-# 新建禁用和点击当前场景不重复切换。跑在 ctest 里，不依赖 OBS。
-add_executable(
-  test_dock_ui
-  test_dock_ui.cpp
+set(DOCK_SOURCES
   fake_obs.cpp
   fake_obs.h
   ${CMAKE_CURRENT_SOURCE_DIR}/../src/tree_dock.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/tree_model.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/scene_menu.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/mru_bar.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/obs_compat.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/../src/tree_dock.h
   ${CMAKE_CURRENT_SOURCE_DIR}/../src/obs_bridge.h
   ${CMAKE_CURRENT_SOURCE_DIR}/../src/tree_store.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/../src/projection.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/../src/contrast.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/../src/contrast.h
+)
+
+# 最小 UI 回归：真的 TreeDock + fake_obs，离屏验证搜索状态、提示显隐、
+# 新建禁用和点击当前场景不重复切换。跑在 ctest 里，不依赖 OBS。
+add_executable(
+  test_dock_ui
+  test_dock_ui.cpp
+  ${DOCK_SOURCES}
 )
 target_include_directories(test_dock_ui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src ${SA_OBS_INCLUDE_DIR})
 target_compile_definitions(
@@ -59,15 +67,7 @@ add_executable(
   bench_dock
   EXCLUDE_FROM_ALL
   bench_dock.cpp
-  fake_obs.cpp
-  fake_obs.h
-  ${CMAKE_CURRENT_SOURCE_DIR}/../src/tree_dock.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/../src/tree_dock.h
-  ${CMAKE_CURRENT_SOURCE_DIR}/../src/obs_bridge.h
-  ${CMAKE_CURRENT_SOURCE_DIR}/../src/tree_store.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/../src/projection.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/../src/contrast.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/../src/contrast.h
+  ${DOCK_SOURCES}
 )
 target_include_directories(bench_dock PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src ${SA_OBS_INCLUDE_DIR})
 target_compile_definitions(bench_dock PRIVATE SA_QT_PLUGIN_PATH="${SA_QT_PLUGIN_DIR}")
@@ -80,15 +80,7 @@ add_executable(
   dock_render
   EXCLUDE_FROM_ALL
   dock_render.cpp
-  fake_obs.cpp
-  fake_obs.h
-  ${CMAKE_CURRENT_SOURCE_DIR}/../src/tree_dock.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/../src/tree_dock.h
-  ${CMAKE_CURRENT_SOURCE_DIR}/../src/obs_bridge.h
-  ${CMAKE_CURRENT_SOURCE_DIR}/../src/tree_store.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/../src/projection.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/../src/contrast.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/../src/contrast.h
+  ${DOCK_SOURCES}
 )
 target_include_directories(dock_render PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src ${SA_OBS_INCLUDE_DIR})
 target_link_libraries(dock_render PRIVATE Qt6::Widgets)

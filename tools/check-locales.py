@@ -16,7 +16,7 @@ import io, os, re, glob, subprocess, unicodedata
 
 MINE = "data/locale"
 OBS = ".deps/obs-studio-33.0.0/frontend/data/locale"
-SRC = ["src/tree_dock.cpp", "src/tree_dock.h", "src/obs_bridge.cpp", "src/obs_bridge.h", "src/module.cpp"]
+SRC = sorted(glob.glob("src/*.cpp") + glob.glob("src/*.h"))
 
 problems = []
 

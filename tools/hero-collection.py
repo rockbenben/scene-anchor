@@ -19,7 +19,7 @@ import sys
 MAIN_CANVAS = "6c69626f-6273-4c00-9d88-c5136d61696e"
 OUT_DIR = sys.argv[1] if len(sys.argv) > 1 else ".deps/obs33-portable/config/obs-studio/basic/scenes"
 
-# the eight presets from src/tree_dock.cpp; the icons are lightened at draw time
+# the eight presets from src/scene_menu.cpp; the icons are lightened at draw time
 RED, BLUE, YELLOW, PURPLE = "#d13438", "#0078d4", "#c19c00", "#8764b8"
 
 TREES = {

@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "tree_dock.h"
+#include "tree_view.h"
 #include "contrast.h"
 #include "obs_bridge.h"
 #include <QColor>
-#include <QColorDialog>
 #include <QDockWidget>
 #include <QFont>
 #include <QFrame>
@@ -13,34 +13,26 @@
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QIcon>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
 #include <QLabel>
 #include <QShortcut>
 #include <QStyleHints>
 #include <QLineEdit>
 #include <QMenu>
 #include <QMessageBox>
-#include <QMimeData>
-#include <QTimer>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPalette>
 #include <QPixmap>
 #include <QResizeEvent>
-#include <QScreen>
 #include <QScopedValueRollback>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSortFilterProxyModel>
-#include <QSpinBox>
 #include <QTimer>
 #include <QToolButton>
 #include <QVector>
 #include <QVBoxLayout>
-#include <QWidgetAction>
 #include <algorithm>
 #include <cmath>
 #include <tuple>
@@ -51,8 +43,6 @@
 #include <obs.h>
 #include <plugin-support.h>
 #include <util/bmem.h>
-
-static const char *kMime = "application/x-scene-anchor";
 
 // Task 12 fix round 1：单一中性灰在 OBS 内建主题上量过 WCAG 对比度不达标——
 // #8a8a8a 对 Yami light(#E5E5E5) 背景仅 2.74:1，达不到图形元素 3:1 的门槛
@@ -112,79 +102,9 @@ static QIcon anchorDotsIcon(bool dark)
 // QPushButton 的那一份）。这两个按钮自己长得就是 ⋯，已经表示"这里还有更多"，
 // 两个记号挤在 25px 宽里会被读成一个画坏的图形。菜单是单击展开的，箭头纯属重复提示。
 // 只加这一条子控件规则：部件级样式表与 OBS 的应用级样式表是叠加的，按钮其余外观仍走主题。
-static void hideMenuIndicator(QToolButton *btn)
+void TreeDock::hideMenuIndicator(QToolButton *btn)
 {
 	btn->setStyleSheet(QStringLiteral("QToolButton::menu-indicator { image: none; width: 0px; }"));
-}
-
-// MRU chip 的宽度上限。量具 tests/ux_probe.cpp 实测：不设上限时五个中文场景名的 chip
-// 自然宽度合计 911px，QHBoxLayout 的最小宽度因而被顶到 915px，并原样传导成整个 dock 的
-// 最小宽度——dock 无法被拖窄成侧边栏，且在任何宽度下最右侧 chip 都溢出容器（截图可见）。
-// 上限 + 省略号把单个 chip 封顶，滚动区则让整条不再参与 dock 的最小宽度计算。
-static constexpr int kMruChipMax = 150;
-// 下限：低于此宽度 chip 读不出是哪个场景。真机上 64 太小——297 逻辑像素宽的 dock 里
-// 塞下 4 个，每个只剩「自…屏」「sc…像头」这种两头各两字的残段，等于没有。
-// 88 起步换来每行少一两个 chip，但每个都认得出。MRU 的价值本来也集中在最前面一两个。
-static constexpr int kMruChipMin = 88;
-// 省略之后**至少还要剩多少像素的名字**才算认得出。48px ≈ 10pt 下四个汉字或八个拉丁字母；
-// 量具实测 dock 200 宽时第二枚 chip 是「scr…摄像头」——两头各截一点，中间一个省略号，
-// 认不出是哪个场景，白占一格。宁可少画一枚，也不摆一枚读不出的。
-static constexpr int kMruChipMinText = 48;
-// 「⋯」溢出按钮的宽度（含间距），放不下的最近场景从这里进菜单。
-static constexpr int kMruOverflowWidth = 26;
-
-// 三个布尔选项的配置键，存在 OBS 用户配置的 [SceneAnchor] 段，与 DoubleClick 同处。
-// 默认全为 true，即加入选项之前的既有行为。
-// 默认值与键名绑在一起：读取处和菜单勾选处各写一遍默认值时极易分叉——本项目已经犯过一次
-// （图标默认改成 false 后，菜单那侧仍按 true 取，结果图标关着而菜单显示勾选）。
-struct Opt {
-	const char *key;
-	bool def;
-};
-static constexpr Opt kOptSelectSwitches{"SelectSwitches", true}; // 选中（含方向键）即切换场景
-static constexpr Opt kOptShowMru{"ShowMru", true};               // 显示最近使用条
-// 树里的图标（文件夹与场景一起开关，不是只管场景——键名 SceneIcons 是历史包袱，
-// 不能改，改了已有用户的设置会丢）。默认开，取舍理由见 rebuild 里染色那一段。
-static constexpr Opt kOptIcons{"SceneIcons", true};
-// 预设色按"好看"挑（Fluent 那一组），不按"在所有背景上够对比"挑——后者解出来的是
-// 一组被逼到 100% 饱和的刺眼色（#f80000 / #927900 / #da00da 之流）。可读性交给
-// readableOn 在绘制时解决。
-struct Preset {
-	const char *hex;
-	const char *key; // locale 键后缀
-};
-static const Preset kColors[8] = {
-	{"#d13438", "Red"},  {"#ca5010", "Orange"}, {"#c19c00", "Yellow"}, {"#107c10", "Green"},
-	{"#038387", "Teal"}, {"#0078d4", "Blue"},   {"#8764b8", "Purple"}, {"#881798", "Magenta"},
-};
-
-static bool presetHas(const QString &hex)
-{
-	for (const Preset &p : kColors)
-		if (hex.compare(QString::fromUtf8(p.hex), Qt::CaseInsensitive) == 0)
-			return true;
-	return false;
-}
-
-// 对比度求解（readableOn / 两个门槛）在 src/contrast.{h,cpp} —— 那里能被不链 libobs 的单元测试直接调用。
-
-// 颜色菜单的色块。当前所选那一格加一圈高对比描边——**不能靠 QAction 的勾选标记**：
-// 带图标的 QAction，勾与图标抢同一列，在 OBS 的样式表下勾会被图标盖掉，结果就是
-// "当前色没打勾"（用户实测报告）。同子菜单里「最近使用」「图标」能看到勾，
-// 正因为它们没有图标。描边不依赖样式表行为，深浅主题都成立。
-static QPixmap colorSwatch(const QColor &raw, const QVector<QColor> &bgs, const QColor &fg, bool current)
-{
-	QPixmap px(16, 16);
-	px.fill(Qt::transparent);
-	QPainter p(&px);
-	p.setRenderHint(QPainter::Antialiasing, false);
-	p.fillRect(QRect(1, 1, 14, 14), readableOn(raw, bgs, kMinContrast));
-	if (current) {
-		p.setPen(QPen(fg, 2));
-		p.drawRect(QRect(1, 1, 13, 13));
-	}
-	p.end();
-	return px;
 }
 
 // 颜色标签的呈现方式换过三轮，记录下来免得有人再走一遍：
@@ -205,263 +125,6 @@ static QIcon tintedIcon(const QIcon &src, const QColor &c)
 	p.fillRect(pm.rect(), c);
 	p.end();
 	return QIcon(pm);
-}
-
-QStringList AnchorModel::mimeTypes() const
-{
-	return {QString::fromUtf8(kMime)};
-}
-Qt::DropActions AnchorModel::supportedDropActions() const
-{
-	return Qt::MoveAction;
-}
-
-QMimeData *AnchorModel::mimeData(const QModelIndexList &indexes) const
-{
-	// 拖拽结果必须按文档序而非选择序，这正是被替代插件多选拖拽出错的地方（J-3）：
-	// 用户随手多选出的 QModelIndexList 顺序不保证跟树上位置一致，直接喂给 moveNodes 会错乱。
-	QModelIndexList sorted = indexes;
-	std::sort(sorted.begin(), sorted.end(), [](const QModelIndex &a, const QModelIndex &b) {
-		QModelIndex x = a, y = b;
-		std::vector<int> pa, pb;
-		for (; x.isValid(); x = x.parent())
-			pa.insert(pa.begin(), x.row());
-		for (; y.isValid(); y = y.parent())
-			pb.insert(pb.begin(), y.row());
-		return pa < pb;
-	});
-	QJsonArray arr;
-	for (const QModelIndex &idx : sorted) {
-		if (idx.column() != 0)
-			continue;
-		QStandardItem *it = itemFromIndex(idx);
-		const int kind = it->data(RoleKind).toInt();
-		QJsonObject o;
-		o["canvas"] = it->data(RoleCanvas).toString();
-		o["key"] = it->data(RoleKey).toString();
-		o["placed"] = it->data(RolePlaced).toBool() || kind == RowPlan::Folder;
-		o["uuid"] = it->data(RoleUuid).toString();
-		QJsonArray p;
-		for (const QVariant &v : it->data(RolePath).toList())
-			p.append(v.toInt());
-		o["path"] = p;
-		arr.append(o);
-	}
-	auto *mime = new QMimeData();
-	mime->setData(QString::fromUtf8(kMime), QJsonDocument(arr).toJson(QJsonDocument::Compact));
-	return mime;
-}
-
-// 自绘展开箭头。两个理由，都在真机上量过：
-//
-// 一、Qt 默认样式画的箭头在深色主题下几乎看不见。OBS 的主题文件里一条 QTreeView /
-// ::branch 规则都没有（它自己没有 QTreeView，来源列表是 QListView 手工拼 widget），
-// 于是分支指示器落到 Qt 默认实现，用 palette.dark() 上色——深色主题下量到
-// rgb(27,27,27) 压 rgb(39,42,51)，对比度 1.20:1；同一行的文字是 12.68。
-// 改用调色板的文字色，深浅主题自动跟随。
-//
-// 二、Qt 只给 hasChildren 为真的行画箭头，于是**空文件夹**没有任何标记。关掉图标后
-// 它和场景行长得一模一样，分不出哪个是容器。这里按 RoleKind 画，空文件夹照样有箭头，
-// 只是压低透明度表示"里面还没东西"。OBS 的空分组同样保留展开控件
-// （SourceTreeItem.cpp:528），口径一致。
-class AnchorTreeView : public QTreeView {
-public:
-	using QTreeView::QTreeView;
-	bool dragging() const { return dragging_; }
-
-protected:
-	void mousePressEvent(QMouseEvent *e) override
-	{
-		// 上一轮拖拽的旗标留到下一次按下再清：QDrag::exec() 返回后 Qt 仍可能补发
-		// clicked，若在 startDrag 返回时就清掉，松手会被当成一次普通点击。
-		dragging_ = false;
-		QTreeView::mousePressEvent(e);
-	}
-	void startDrag(Qt::DropActions actions) override
-	{
-		dragging_ = true;
-		QTreeView::startDrag(actions); // 内部 QDrag::exec() 阻塞到拖拽结束
-	}
-	void drawBranches(QPainter *p, const QRect &rect, const QModelIndex &index) const override
-	{
-		const int ind = indentation();
-		if (ind <= 0 || rect.width() < ind)
-			return;
-		// rect 是本行左侧的整块分支区，宽度恰好 (层级 + 根装饰) * indentation。
-		// 最右一格留给本行自己的展开箭头，左边每一格对应一层祖先。
-		const int cells = rect.width() / ind;
-		const QColor base = palette().color(QPalette::Text);
-
-		p->save();
-		p->setRenderHint(QPainter::Antialiasing, true);
-
-		// 缩进导引线：每层祖先在自己那一格的中线画一条竖线，贯穿整行高度，连成一列。
-		// 关掉图标后深度**只能**靠缩进读，而 dock 可以窄到 120 逻辑像素、树可以嵌套多层，
-		// 那时"这个场景到底属于哪个文件夹"很难扫。透明度压到 34：扫得见，不抢戏。
-		// 不用 Qt 默认那套虚线连接线——它按"有没有后续兄弟"变形，在这个深度只是噪声。
-		if (cells > 1) {
-			QColor g = base;
-			g.setAlpha(34);
-			p->setPen(QPen(g, 1.0));
-			for (int i = 0; i < cells - 1; ++i) {
-				const qreal x = rect.left() + ind * (i + 0.5);
-				p->drawLine(QPointF(x, rect.top()), QPointF(x, rect.bottom() + 1));
-			}
-		}
-
-		// 展开箭头：只有文件夹行有。
-		if (index.data(RoleKind).toInt() == RowPlan::Folder) {
-			const QRectF cell(rect.right() + 1 - ind, rect.top(), ind, rect.height());
-			const bool hasKids = index.data(RoleHasKids).toBool();
-			QColor c = base;
-			c.setAlpha(hasKids ? 190 : 110); // 空文件夹压暗：是容器，但里面没东西
-			const qreal s = ind * 0.20;      // 半臂长随缩进走，改 indentation 不用改这里
-			const QPointF ctr = cell.center();
-			QPainterPath path;
-			if (isExpanded(index)) { // 展开：˅
-				path.moveTo(ctr.x() - s, ctr.y() - s * 0.5);
-				path.lineTo(ctr.x(), ctr.y() + s * 0.5);
-				path.lineTo(ctr.x() + s, ctr.y() - s * 0.5);
-			} else { // 折叠：›
-				path.moveTo(ctr.x() - s * 0.5, ctr.y() - s);
-				path.lineTo(ctr.x() + s * 0.5, ctr.y());
-				path.lineTo(ctr.x() - s * 0.5, ctr.y() + s);
-			}
-			QPen pen(c, 1.4);
-			pen.setCapStyle(Qt::RoundCap);
-			pen.setJoinStyle(Qt::RoundJoin);
-			p->setPen(pen);
-			p->setBrush(Qt::NoBrush);
-			p->drawPath(path);
-		}
-		p->restore();
-	}
-
-private:
-	bool dragging_ = false;
-};
-
-bool AnchorModel::canDropMimeData(const QMimeData *data, Qt::DropAction, int, int, const QModelIndex &parent) const
-{
-	if (!data->hasFormat(QString::fromUtf8(kMime)))
-		return false;
-	if (parent.isValid()) {
-		QStandardItem *p = itemFromIndex(parent);
-		const int k = p->data(RoleKind).toInt();
-		if (k == RowPlan::Scene)
-			return false; // 场景不是容器
-		// 目标 canvas 必须与所有源一致——跨 canvas 移动无安全语义（canDropMimeData 层的第一道拒绝）
-		const auto arr = QJsonDocument::fromJson(data->data(QString::fromUtf8(kMime))).array();
-		for (const auto v : arr)
-			if (v.toObject()["canvas"].toString() != p->data(RoleCanvas).toString())
-				return false;
-	}
-	return true;
-}
-
-bool AnchorModel::dropMimeData(const QMimeData *data, Qt::DropAction, int row, int, const QModelIndex &parent)
-{
-	const auto arr = QJsonDocument::fromJson(data->data(QString::fromUtf8(kMime))).array();
-	if (arr.isEmpty())
-		return false;
-	auto *b = ObsBridge::get();
-
-	// 目标：folder → 其 store 路径；header/空白 → 该 canvas 根
-	QString canvas;
-	NodePath destFolder;
-	QStandardItem *container = parent.isValid() ? itemFromIndex(parent) : nullptr;
-	if (parent.isValid()) {
-		canvas = container->data(RoleCanvas).toString();
-		if (container->data(RoleKind).toInt() == RowPlan::Folder) {
-			for (const QVariant &v : container->data(RolePath).toList())
-				destFolder.push_back(v.toInt());
-			const auto *dest = b->store.nodeAt(canvas, destFolder);
-			if (!dest || dest->key() != container->data(RoleKey).toString())
-				return false;
-		}
-		// header → destFolder 留空 = 根
-	} else {
-		// 视口空白（多 canvas 时 header 恒是顶层行，这条路径基本只有单 canvas 才可能命中）：根，
-		// canvas 取拖拽项里第一个（文档序）的 canvas；跨 canvas 项下面静默丢弃（双保险，见 J-3）
-		canvas = arr.first().toObject()["canvas"].toString();
-	}
-
-	// destIndex 坐标陷阱（本项目同一形状的第三个缺陷，前两个是 J-3/R-19——下一个改这里的人
-	// 请先读完这段）：row 是 Qt 给的**视图行号**，落在这个 drop 容器（folder 的 model 子项，
-	// 或 canvas 根）当前显示的行序里；moveNodes 的 destIndex 要的却是**store 子索引**，是
-	// TreeNode::children 数组里的位置。这两套坐标只在"每个 store 子节点都恰好产生一行"时
-	// 才重合。removeSceneWithUndo 故意把删除场景的僵尸节点留在 store 里等 Ctrl+Z，
-	// SCENE_LIST_CHANGED 又不触发 resolveAndPrune 去清掉它，walkChildren 对活不下去的 uuid
-	// 不产行——store 子数组因此能出现"没有对应行"的空洞，单纯数行号数出来的位置会比真实
-	// store 索引偏小（复现：文件夹 [S1,S2,S3]，删 S2 留僵尸，视图只剩 [S1,S3] 两行，原先
-	// "数行号"的算法会把"拖到底部"算成 store 索引 2——正好卡在 S3 前面，插入点相对 S3
-	// 抵消掉，肉眼看不出任何移动）。
-	// 改法：直接读目标行自身的 RolePath 末位当 store 索引，不再数行。目标行落在根部未归类
-	// 尾区（不是 Folder 也不是 RolePlaced）时视同没有目标行，退回"最后一个已放置子项的
-	// store 索引 + 1"（等价于 append）；容器里没有任何已放置子项时退回 0。moveNodes/
-	// placeScene 内部仍会对这个值做既有的 clamp，这里不用重复夹一遍。
-	auto containerRowCount = [&] {
-		return container ? container->rowCount() : rowCount();
-	};
-	auto containerChild = [&](int i) {
-		return container ? container->child(i) : item(i);
-	};
-	auto isPlacedRow = [](QStandardItem *c) {
-		return c->data(RoleKind).toInt() == RowPlan::Folder || c->data(RolePlaced).toBool();
-	};
-	const int rowCnt = containerRowCount();
-	int destIndex;
-	if (row >= 0 && row < rowCnt && isPlacedRow(containerChild(row))) {
-		const QVariantList pl = containerChild(row)->data(RolePath).toList();
-		destIndex = pl.isEmpty() ? 0 : pl.last().toInt();
-	} else {
-		int lastPlaced = -1;
-		for (int i = 0; i < rowCnt; ++i)
-			if (isPlacedRow(containerChild(i)))
-				lastPlaced = i;
-		destIndex = (lastPlaced < 0) ? 0
-					     : containerChild(lastPlaced)->data(RolePath).toList().last().toInt() + 1;
-	}
-
-	b->applyTreeOp(obs_module_text("SceneAnchor.Undo.Move"), [&]() {
-		bool any = false;
-		std::vector<NodePath> paths;
-		std::vector<QString> unplaced;
-		for (const auto v : arr) {
-			const QJsonObject o = v.toObject();
-			if (o["canvas"].toString() != canvas)
-				continue; // 跨 canvas 项静默丢弃
-			if (o["placed"].toBool()) {
-				NodePath p;
-				for (const auto pv : o["path"].toArray())
-					p.push_back(pv.toInt());
-				// QDrag 的嵌套事件循环里可能发生撤销或重排，旧路径不能代表原对象。
-				const auto *source = b->store.nodeAt(canvas, p);
-				if (!source || source->key() != o["key"].toString())
-					return false;
-				paths.push_back(std::move(p));
-			} else {
-				const QString uuid = o["uuid"].toString();
-				if (b->store.findScene(canvas, uuid) || b->sceneNameIfMainCanvas(uuid).isEmpty())
-					return false;
-				unplaced.push_back(uuid);
-			}
-		}
-		// 已放置项与未归类项必须串接在同一个插入点上。moveNodes 会自行下调插入点（同父且在
-		// 目标之前的项被移走），祖先吞并也会减少实际移动数——拿原始 destIndex + paths.size()
-		// 推算会错位（反例：F=[A,B]，多选 F 内的 A 与未归类 S 拖到"B 之前"，S 会落到 B 之后，R-19）。
-		int base = destIndex, moved = 0;
-		if (!paths.empty()) {
-			if (!b->store.moveNodes(canvas, paths, destFolder, destIndex, &base, &moved))
-				return false; // 无效落点取消整次拖拽，不能只移动未归类项
-			any = true;
-		}
-		int off = moved;
-		for (const QString &u : unplaced)
-			any |= b->store.placeScene(canvas, u, destFolder, base + off++);
-		return any;
-	});
-	return false; // 不让 Qt 自己动行——applyTreeOp 已排队同步模型，二者打架（J-3）
 }
 
 TreeDock::TreeDock()
@@ -650,18 +313,21 @@ TreeDock::TreeDock()
 	btnSettings_->setMenu(settingsMenu);
 
 	auto *b = ObsBridge::get();
-	// 编辑提交和拖放都可能在 Qt 的模型通知栈中触发同步。必须排队，避免代理仍在
-	// 使用旧索引时移除行（曾引发 qt6gui 访问违例）。libobs 的改名信号还可能来自其他线程。
-	// 创建和复制等操作可能同时收到 store 和前端的通知，同一轮只投影一次。
-	auto *sync = new QTimer(this);
-	sync->setSingleShot(true);
-	connect(b, &ObsBridge::needsRebuild, this, [sync] {
-		if (!sync->isActive())
-			sync->start(0);
+	connect(b, &ObsBridge::collectionChanging, this, [this] {
+		QScopedValueRollback<bool> guard(rebuilding_, true);
+		clickSwitchTimer_.stop();
+		pendingClickUuid_.clear();
+		pendingEditKey_.clear();
+		resetRows_ = true;
+		delete std::exchange(collection_, nullptr);
+		setEnabled(false);
+		if (mruMoreMenu_)
+			mruMoreMenu_->close();
+		refreshMru();
 	});
-	connect(sync, &QTimer::timeout, this, &TreeDock::rebuild);
-	connect(b, &ObsBridge::sceneRenamed, this, &TreeDock::onSceneRenamed, Qt::QueuedConnection);
-	connect(b, &ObsBridge::sceneStateChanged, this, &TreeDock::onSceneStateChanged);
+	connect(b, &ObsBridge::collectionReady, this, &TreeDock::bindCollection);
+	if (!b->changingCollection())
+		bindCollection();
 	connect(view_, &QTreeView::customContextMenuRequested, this, &TreeDock::onContextMenu);
 
 	// 搜索实时过滤：接上 Task 7 建好但从未生效的 proxy_ 过滤器，第一次让视图行号与源模型行号分离。
@@ -895,15 +561,34 @@ TreeDock::TreeDock()
 					[&] { return bb->store.removeNode(cv, p); });
 		} else if (kind == RowPlan::Scene) {
 			const QString uuid = it->data(RoleUuid).toString();
+			const auto generation = bb->generation();
 			if (QMessageBox::question(
 				    this, QString::fromUtf8(obs_module_text("SceneAnchor.Menu.RemoveScene")),
 				    QString::fromUtf8(obs_module_text("SceneAnchor.ConfirmRemove")).arg(it->text())) ==
-			    QMessageBox::Yes)
+			    QMessageBox::Yes && generation == bb->generation())
 				bb->removeSceneWithUndo(uuid);
 		}
 	});
 
 	obs_log(LOG_INFO, "dock constructed");
+}
+
+void TreeDock::bindCollection()
+{
+	auto *b = ObsBridge::get();
+	collection_ = new QObject(this);
+	// 编辑提交和拖放都可能在 Qt 的模型通知栈中触发同步。必须排队，避免代理仍在
+	// 使用旧索引时移除行（曾引发 qt6gui 访问违例）。libobs 的改名信号还可能来自其他线程。
+	// 创建和复制等操作可能同时收到 store 和前端的通知，同一轮只投影一次。
+	auto *sync = new QTimer(collection_);
+	sync->setSingleShot(true);
+	connect(b, &ObsBridge::needsRebuild, collection_, [sync] {
+		if (!sync->isActive())
+			sync->start(0);
+	});
+	connect(sync, &QTimer::timeout, this, &TreeDock::rebuild);
+	connect(b, &ObsBridge::sceneRenamed, collection_, [this](const QString &id) { onSceneRenamed(id); }, Qt::QueuedConnection);
+	connect(b, &ObsBridge::sceneStateChanged, collection_, [this] { onSceneStateChanged(); });
 }
 
 void TreeDock::addFolder(const QString &canvas, const NodePath &parent, int index)
@@ -1032,9 +717,16 @@ static std::vector<Placement> prepareRows(QStandardItem *root, const std::vector
 
 void TreeDock::rebuild()
 {
-	if (rebuilding_)
+	if (rebuilding_ || !collection_)
 		return;
 	rebuilding_ = true;
+	if (resetRows_) {
+		// 复制集合可能复用 UUID。只在新集合已就绪、Qt 已退出旧模型通知栈后丢弃旧行。
+		items_.clear();
+		model_->removeRows(0, model_->rowCount());
+		resetRows_ = false;
+		setEnabled(true);
+	}
 
 	// Task 12 fix round 1：图标按主题分色（见 anchorFolderIcon/anchorSceneIcon），
 	// THEME_CHANGED 触发的这次 rebuild 必须真的换色——static 缓存会把第一次主题下的
@@ -1230,7 +922,7 @@ void TreeDock::rebuild()
 	updateRemoveTooltip();
 	if (!pendingEditKey_.isEmpty()) {
 		const QString key = std::exchange(pendingEditKey_, QString());
-		QTimer::singleShot(0, this, [this, key] {
+		QTimer::singleShot(0, collection_, [this, key] {
 			const QModelIndex idx = findRowIndex(key);
 			if (!idx.isValid())
 				return;
@@ -1247,9 +939,11 @@ void TreeDock::rebuild()
 
 void TreeDock::restoreExpansion()
 {
+	if (!collection_)
+		return;
 	// 等代理映射稳定后再恢复。读取最新 store，避免捕获已经删除的行或过期展开态。
 	const auto generation = ++expansionGeneration_;
-	QTimer::singleShot(0, this, [this, generation] {
+	QTimer::singleShot(0, collection_, [this, generation] {
 		if (generation != expansionGeneration_)
 			return;
 		QScopedValueRollback<bool> guard(rebuilding_, true);
@@ -1382,536 +1076,6 @@ void TreeDock::resizeEvent(QResizeEvent *e)
 		refreshMru();
 }
 
-void TreeDock::refreshMru()
-{
-	mruWidth_ = width();
-	auto *b = ObsBridge::get();
-	const QStringList mru = b->store.mru();
-
-	// 清空时只摘布局并隐藏，deleteLater 留给事件循环：本函数可能正在某个 chip 的
-	// clicked 信号里被调用（点 chip → 切场景 → sceneStateChanged → 这里），
-	// 同步 delete 掉信号发送者不安全。
-	auto clearChips = [this] {
-		for (QToolButton *chip : mruChips_) {
-			mruLayout_->removeWidget(chip);
-			chip->hide();
-			chip->deleteLater();
-		}
-		mruChips_.clear();
-		if (mruMore_) {
-			mruLayout_->removeWidget(mruMore_);
-			mruMore_->hide();
-			mruMore_->deleteLater();
-			mruMore_ = nullptr;
-			mruMoreMenu_ = nullptr;
-		}
-	};
-
-	// 关掉时直接隐藏并返回，不再枚举场景（本函数每次场景切换都会跑）。
-	if (!b->option(kOptShowMru.key, kOptShowMru.def)) {
-		clearChips();
-		mruScroll_->setVisible(false);
-		return;
-	}
-
-	// MRU 只有最近几个 uuid：逐个按 uuid 取名，不再为整条 MRU 枚举整棵场景列表。
-	// 之前这里调 liveCanvases() + 建全场景名字表，切换耗时随场景数线性增长；
-	// 现在只剩 ≤5 次 obs_get_source_by_uuid。
-	QVector<QPair<QString, QString>> mruItems;
-	mruItems.reserve(mru.size());
-	for (const QString &u : mru) {
-		const QString name = b->sceneNameIfMainCanvas(u);
-		if (!name.isEmpty())
-			mruItems.push_back({u, name});
-	}
-	const int live_ = mruItems.size();
-
-	// chip 宽度按当前可用宽度均分，而不是恒用上限。恒用上限时五个 chip 在真机 449 逻辑像素
-	// 宽的 dock 里必然溢出，滚动区就常驻一条 12px 高的横向滚动条——MRU 区域从 34px 涨到 46px，
-	// 在一个 dock 里这点纵向空间不便宜。均分后常见宽度下不再出现滚动条；窄到连下限都放不下时
-	// 才让它出现，那种宽度下本来也塞不进五个有名字的按钮。
-	// 用 dock 自己的宽度算，不用滚动区的 viewport 宽度：refreshMru 是从 resizeEvent 里
-	// 调的，那一刻 viewport 还停在上一轮的几何上（量具实测：dock 200 时 viewport 报 100），
-	// 拿它当可用宽度会把「放得下」判成放不下，整条被藏掉。
-	const int avail = qMax(60, width() - 8);
-	// 先定「画几枚」，再让它们均分宽度——顺序不能反。先均分再看放不放得下的话，窄 dock 上
-	// 五枚 chip 会各自缩到 40px 出头（真机 217 逻辑像素宽时实测缩到只剩 "自习室…" "YY开…"
-	// 这种四字残段）并顶出一条横向滚动条：既读不出是哪个场景，又白吃 12px 纵向。
-	// 从多到少试，取第一个「每枚省略后都还认得出」的数量；画不下的进「⋯」。
-	const int maxFit = std::max(1, (avail + 2) / (kMruChipMin + 2));
-	QFontMetrics fm(mruBar_->font());
-	// 两轮策略，先严后宽：第一轮只接受「每一枚都放得下全名」的数量，第二轮才允许省略到
-	// 还剩 kMruChipMinText 像素。少了第一轮，会出现 297 宽画两枚全名、320 宽反而画三枚
-	// 省略名这种「越宽越难读」的倒挂（量具实测过）。
-	auto pick = [&](bool strict) {
-		for (int n = std::min(live_, maxFit); n >= 1; --n) {
-			const bool needsMore = n < live_;
-			const int items = n + (needsMore ? 1 : 0); // n 枚 chip，外加挤不下时的 ⋯
-			const int chrome = 2 * (items - 1) + 8 + (needsMore ? kMruOverflowWidth : 0);
-			const int w = std::clamp((avail - chrome) / n, kMruChipMin, kMruChipMax);
-			// 夹到下限之后可能反而放不下（两枚 88 + ⋯ 就超出 200 宽的 dock）。
-			// 放不下就少画一枚，而不是让这一条常驻一条横向滚动条。
-			if (n * w + chrome > avail)
-				continue;
-			bool ok = true;
-			for (int i = 0; i < n; ++i) {
-				const QString &name = mruItems[i].second;
-				const int full = fm.horizontalAdvance(name);
-				ok = strict ? full <= w - 16
-					    : fm.horizontalAdvance(fm.elidedText(name, Qt::ElideMiddle, w - 16)) >=
-						      kMruChipMinText;
-				if (!ok)
-					break;
-			}
-			if (ok)
-				return qMakePair(n, w);
-		}
-		return qMakePair(0, kMruChipMax);
-	};
-	int show = 0, cap = kMruChipMax;
-	std::tie(show, cap) = pick(true);
-	if (show == 0)
-		std::tie(show, cap) = pick(false);
-	// 连一枚下限宽的 chip 都塞不进（极窄 dock）时不要整条藏掉：画一枚能画多宽画多宽，
-	// 剩下的进「⋯」。藏起来等于告诉用户「这个功能没了」，而这里只是暂时挤不下。
-	if (show == 0 && live_ > 0) {
-		show = 1;
-		cap = qMax(40, avail - (live_ > 1 ? kMruOverflowWidth + 10 : 8));
-	}
-
-	const int inserted = show;
-	// 条高取**不受宽度约束时**的 chip 高度，一次量好。被压窄的按钮 sizeHint 会变高
-	// （量具实测窄 dock 上 36、宽 dock 上 24），拿它定条高就等于让条高跟着 dock 宽度跳——
-	// 拖一下 dock，整棵树上下爬 12px。
-	int chipH = 0;
-	{
-		QToolButton probe(mruBar_);
-		probe.setAutoRaise(true);
-		chipH = probe.sizeHint().height();
-	}
-	// 有最近场景被宽度挤掉时，给一个「⋯」把它们列全。不这么做，「放不下的」在界面上
-	// 毫无交代（日志里那句 dropped for width 只有开发者看得到），而 MRU 的价值恰恰
-	// 集中在最前面几个之外的中段。
-	const bool needMore = inserted > 0 && inserted < live_;
-	// 切换场景只改变 MRU 顺序，不必每点一次就销毁重建整条。只有 chip 数量或「⋯」
-	// 是否存在变化时才重建控件，其余情况只改文字/tooltip/宽度。
-	if ((int)mruChips_.size() != inserted || ((mruMore_ != nullptr) != needMore)) {
-		clearChips();
-		for (int i = 0; i < inserted; ++i) {
-			auto *chip = new QToolButton(mruBar_);
-			chip->setAutoRaise(true);
-			// uuid 放在 property 里，点击时现取：同一枚 chip 会随着 MRU 顺序换代表不同场景。
-			connect(chip, &QToolButton::clicked, this, [chip] {
-				const QString u = chip->property("uuid").toString();
-				if (!u.isEmpty())
-					ObsBridge::get()->switchToScene(u);
-			});
-			mruChips_.push_back(chip);
-			mruLayout_->insertWidget(i, chip);
-		}
-		if (needMore) {
-			mruMore_ = new QToolButton(mruBar_);
-			mruMore_->setAutoRaise(true);
-			mruMore_->setText(QStringLiteral("⋯"));
-			mruMore_->setFixedWidth(kMruOverflowWidth - 2);
-			// 默认是 DelayedPopup：单击只发 clicked()，要按住才出菜单——一个没有任何
-			// 动作接住的单击，看起来就是按钮坏了。
-			mruMore_->setPopupMode(QToolButton::InstantPopup);
-			hideMenuIndicator(mruMore_);
-			mruMore_->setToolTip(QString::fromUtf8(obs_module_text("SceneAnchor.Mru.More")));
-			mruMore_->setAccessibleName(mruMore_->toolTip());
-			mruMoreMenu_ = new QMenu(mruMore_);
-			mruMore_->setMenu(mruMoreMenu_);
-			mruLayout_->insertWidget(inserted, mruMore_);
-		}
-	}
-	// 场景名可以很长（真机上单个 chip 自然宽度达 231px）。定宽 + 省略，全名进 tooltip。
-	// 省略位置取中间而非结尾：OBS 里的场景名普遍按类别加前缀（真机上就有
-	// 「YY开播-去背景|加底图」与「YY开播-小头像」），从尾部截会把两枚都截成
-	// 「YY开播-…」——两个按钮长得一模一样，等于没有。从中间截保住首尾，
-	// 「YY开…加底图」与「YY开…小头像」仍可区分。
-	// 定宽而不是设上限：上限只封顶不收底，短名字那几枚各自缩成自己的宽度，
-	// 一排 chip 就排出参差的右边（量具实测同一档 dock 里 108 / 106 / 87 / 69）。
-	for (int i = 0; i < inserted; ++i) {
-		auto *chip = mruChips_[i];
-		const QString &uuid = mruItems[i].first;
-		const QString &name = mruItems[i].second;
-		chip->setProperty("uuid", uuid);
-		chip->setFixedWidth(cap);
-		chip->setText(fm.elidedText(name, Qt::ElideMiddle, cap - 16));
-		chip->setToolTip(name);
-		chip->setAccessibleName(name); // 显示文本是省略过的，读屏要拿全名
-		chip->setFixedHeight(chipH);
-	}
-	if (mruMore_) {
-		mruMore_->setFixedHeight(chipH);
-		mruMoreMenu_->clear();
-		for (int i = inserted; i < live_; ++i) {
-			const QString uuid = mruItems[i].first;
-			connect(mruMoreMenu_->addAction(mruItems[i].second), &QAction::triggered, this,
-				[uuid] { ObsBridge::get()->switchToScene(uuid); });
-		}
-	}
-	mruScroll_->setVisible(inserted > 0);
-	if (inserted > 0) {
-		// 高度取 chip 自己的 sizeHint，不取 mruBar_->sizeHint()：后者在此刻布局尚未 activate，
-		// 真机实测返回的是空布局的最小高度（12 逻辑像素），滚动区因此被设成 18 物理像素高，
-		// 把 40 物理像素高的 chip 裁掉大半、并被下方树视图盖住（UIA 量得 scroll=18 / chip=40）。
-		// chip 是本函数刚创建的，它的 sizeHint 与布局激活时机无关。
-		// show 只保证"按下限放得下"；dock 窄到连一个下限宽 chip 都放不下时滚动条仍会出现，
-		// 那时要额外留出它的高度，否则又被裁掉。
-		// 条高 = chip 高 +（真的溢出时）横向滚动条高。溢出与否**问 Qt 要实测**，
-		// 不靠自己把 margin/spacing/按钮边框一项项加回去——那样算永远差几个像素，
-		// 而差错的后果是滚动条出现了却没给它留高度，chip 又被裁掉一截。
-		mruLayout_->activate();
-		const bool overflows = mruBar_->sizeHint().width() > mruScroll_->viewport()->width();
-		const int sb = overflows ? mruScroll_->horizontalScrollBar()->sizeHint().height() : 0;
-		mruScroll_->setFixedHeight(chipH + sb);
-	}
-	// 两个原因都会让 chip 少于 mru 条数，分开报：陈旧条目是数据问题，宽度不足是布局问题，
-	// 混成一句会让下一个看日志的人误判。
-	const int stale = (int)mru.size() - live_;
-	const int clipped = live_ - inserted;
-	if (stale > 0 || clipped > 0)
-		obs_log(LOG_INFO, "refreshMru: %d/%d shown (%d stale, %d dropped for width, cap=%d, avail=%d)",
-			inserted, (int)mru.size(), stale, clipped, cap, avail);
-}
-
-// 右键菜单全集：场景 / 文件夹 / 空白区三分支。K-5：不加「属性」「交互」——原生场景右键菜单本就没有，
-// 场景无属性对话框。树里只有主画布场景（副画布不进树，理由见 ObsBridge::liveCanvases），
-// 因而不再有"这一项对某些场景不可用"的分支。K-4：转场覆盖/多画面显隐读写的是
-// obs_source_get_private_settings 的前端约定 key，灰区 API，spec 已声明，照做不改进。
-void TreeDock::onContextMenu(const QPoint &pos)
-{
-	auto *b = ObsBridge::get();
-	// 菜单和颜色对话框会运行嵌套事件循环。同步尚未执行时，行路径也可能已过期。
-	auto folderPath = [this, b](const QString &cv, const QString &key) -> std::optional<NodePath> {
-		auto *row = items_.value(key);
-		if (!row)
-			return {};
-		auto path = pathOfItem(row);
-		const auto *node = b->store.nodeAt(cv, path);
-		if (!node || node->key() != key)
-			return {};
-		return path;
-	};
-	QMenu menu(this);
-	// 菜单里好几项靠 tooltip 说明后果（删除场景可撤销、粘贴滤镜要先复制、选中即切换会真切画面、
-	// 解散与删除文件夹的差别）。QMenu 默认不显示 action tooltip——只在文件夹分支打开过，
-	// 场景菜单与空白区/⋯ 菜单里的说明因此一直是死的。
-	menu.setToolTipsVisible(true);
-	const QModelIndex pi = view_->indexAt(pos);
-	QStandardItem *it = pi.isValid() ? itemAtSourceIndex(pi) : nullptr;
-	const int kind = it ? it->data(RoleKind).toInt() : -1;
-	const bool canCreate = search_->text().isEmpty();
-	const QString createBlockedTip = QString::fromUtf8(obs_module_text("SceneAnchor.FilterNoDrag"));
-
-	auto addColorMenu = [&](QStandardItem *target) {
-		QMenu *cm = menu.addMenu(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.Color")));
-		const QString cv = target->data(RoleCanvas).toString();
-		const QString key = target->data(RoleKey).toString();
-		const QString uuid = target->data(RoleUuid).toString();
-		auto apply = [folderPath, b, cv, key, uuid](const QString &color) {
-			if (!uuid.isEmpty() && b->sceneNameIfMainCanvas(uuid).isEmpty())
-				return;
-			b->applyTreeOp(obs_module_text("SceneAnchor.Undo.Color"), [&] {
-				auto path = uuid.isEmpty() ? folderPath(cv, key) : b->store.findScene(cv, uuid);
-				if (!path && !uuid.isEmpty()) {
-					if (!b->store.placeScene(cv, uuid, {}, INT_MAX))
-						return false;
-					path = b->store.findScene(cv, uuid);
-				}
-				return path && b->store.setColor(cv, *path, color);
-			});
-		};
-		// 菜单项此前直接显示十六进制码（"#d13438"），对用户毫无意义；改用颜色名。
-		// 色块也过一遍 readableOn，让菜单里看到的就是行上会画出来的那个色：
-		// 背景取菜单自己的 Window 加上鼠标划过时那一格的 Highlight，两块都要读得出。
-		const QVector<QColor> menuBgs{menu.palette().color(QPalette::Window),
-					      menu.palette().color(QPalette::Highlight)};
-		const QColor menuFg = menu.palette().color(QPalette::Text);
-		const QString cur = target->data(RoleColor).toString();
-		for (const Preset &pc : kColors) {
-			QAction *a = cm->addAction(
-				QString::fromUtf8(obs_module_text(QByteArray("SceneAnchor.Color.") + pc.key)));
-			const bool isCur = cur.compare(QString::fromUtf8(pc.hex), Qt::CaseInsensitive) == 0;
-			a->setIcon(QIcon(colorSwatch(QColor(QString::fromUtf8(pc.hex)), menuBgs, menuFg, isCur)));
-			const QByteArray hex(pc.hex);
-			connect(a, &QAction::triggered, this, [apply, hex] { apply(QString::fromUtf8(hex)); });
-		}
-		cm->addSeparator();
-		// 自定义配色：store 里的 color 本来就是任意字符串、渲染走 QColor(QString)，
-		// 所以这条只是补一个入口，没有新的存储或渲染路径。选出来的颜色同样过
-		// readableOn，用户不会因为挑了个深蓝就得到一个看不见的标签。
-		QAction *custom = cm->addAction(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.CustomColor")));
-		if (QColor(cur).isValid() && !presetHas(cur))
-			custom->setIcon(QIcon(colorSwatch(QColor(cur), menuBgs, menuFg, true)));
-		connect(custom, &QAction::triggered, this, [this, apply, cur] {
-			const QColor init = QColor(cur).isValid() ? QColor(cur) : QColor(Qt::white);
-			const QColor picked = QColorDialog::getColor(
-				init, this, QString::fromUtf8(obs_module_text("SceneAnchor.Menu.CustomColor")));
-			if (picked.isValid())
-				apply(picked.name(QColor::HexRgb));
-		});
-		QAction *clear = cm->addAction(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.ClearColor")));
-		connect(clear, &QAction::triggered, this, [apply] { apply(QString()); });
-	};
-
-	if (kind == RowPlan::Scene) {
-		const QString uuid = it->data(RoleUuid).toString();
-
-		QAction *sw = menu.addAction(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.Switch")));
-		connect(sw, &QAction::triggered, this, [b, uuid] { b->transitionToScene(uuid); });
-		menu.addSeparator();
-		// fix round 1 Important：改名按 uuid 在点击时重新定位行（见 findRowIndex 注释），
-		// 不捕获 pi——exec() 期间树可能已被外部事件重建，pi 会失效。
-		// 键盘手势此前在界面上零可见性：F2 改名实现了但没有任何地方说。用 \t 把键位
-		// 排到菜单右侧那一列——**只显字不注册** QAction 快捷键：注册会抢 OBS 的全局键
-		// （F2 现在是树的内建编辑触发，Esc 是只吃搜索框焦点的 WidgetShortcut）。
-		QAction *ren = menu.addAction(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.Rename")) +
-					      QStringLiteral("\tF2"));
-		connect(ren, &QAction::triggered, this, [this, uuid] {
-			const QModelIndex idx = findRowIndex(uuid);
-			if (idx.isValid())
-				view_->edit(idx);
-		});
-		QAction *dup = menu.addAction(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.Duplicate")));
-		connect(dup, &QAction::triggered, this, [b, uuid] { b->duplicateScene(uuid); });
-		QAction *rm = menu.addAction(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.RemoveScene")));
-		// 这是全 dock 最危险的一项，而确认框只问「确定删除吗」。后果与可逆性放在
-		// tooltip 上说（不打断、第一次读、之后不再挡路），确认框本身保持一句短问句。
-		rm->setToolTip(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.RemoveSceneTip")));
-		// 确认框文案用的场景名在菜单构建时取值捕获（sceneName），不捕获 it 本身——同上理由。
-		const QString sceneName = it->text();
-		connect(rm, &QAction::triggered, this, [this, b, uuid, sceneName] {
-			if (QMessageBox::question(
-				    this, QString::fromUtf8(obs_module_text("SceneAnchor.Menu.RemoveScene")),
-				    QString::fromUtf8(obs_module_text("SceneAnchor.ConfirmRemove")).arg(sceneName)) ==
-			    QMessageBox::Yes)
-				b->removeSceneWithUndo(uuid);
-		});
-		menu.addSeparator();
-
-		// 滤镜三项收进子菜单：其中「滤镜」其实是打开 OBS 的滤镜窗口，平铺在复制/粘贴
-		// 旁边读起来像第三种滤镜操作；收起来还让主菜单短两行（这层菜单此前比 dock 高）。
-		QMenu *fm = menu.addMenu(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.Filters")));
-		QAction *cf = fm->addAction(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.CopyFilters")));
-		connect(cf, &QAction::triggered, this, [b, uuid] { b->copyFilters(uuid); });
-		QAction *pf = fm->addAction(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.PasteFilters")));
-		pf->setEnabled(b->hasCopiedFilters());
-		// 灰掉的主键必须自己说为什么灰着，否则用户只会反复点它。
-		pf->setToolTip(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.PasteFiltersTip")));
-		connect(pf, &QAction::triggered, this, [b, uuid] { b->pasteFilters(uuid); });
-		QAction *flt = fm->addAction(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.OpenFilters")));
-		connect(flt, &QAction::triggered, this, [uuid] {
-			obs_source_t *s = obs_get_source_by_uuid(uuid.toUtf8().constData());
-			if (s) {
-				obs_frontend_open_source_filters(s);
-				obs_source_release(s);
-			}
-		});
-		menu.addSeparator();
-
-		// 画面：投影（窗口 + 各显示器）与截屏。两个投影项合成一个子菜单，主菜单再少一行。
-		auto project = [b, uuid](int monitor) {
-			const auto name = b->sceneNameIfMainCanvas(uuid);
-			if (!name.isEmpty())
-				obs_frontend_open_projector("Scene", monitor, nullptr, name.toUtf8().constData());
-		};
-		QMenu *pm = menu.addMenu(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.Projector")));
-		QAction *winProj =
-			pm->addAction(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.WindowProjector")));
-		connect(winProj, &QAction::triggered, this, [project] { project(-1); });
-		QMenu *fsProj = pm->addMenu(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.FullscreenProjector")));
-		const auto screens = QGuiApplication::screens();
-		for (int i = 0; i < screens.size(); ++i) {
-			QScreen *sc = screens[i];
-			// 名字缺失时兜底成「显示器 2」，而不是留出一个连着两个空格的空洞。
-			const QString label =
-				sc->name().isEmpty()
-					? QStringLiteral("%1 %2").arg(
-						  QString::fromUtf8(obs_module_text("SceneAnchor.Menu.DisplayN")),
-						  QString::number(i + 1))
-					: sc->name();
-			// 报物理分辨率：geometry() 给的是逻辑像素，150% 缩放下 2560×1440 的屏
-			// 会写成 1707x960（量具实测），用户拿自己那块屏的分辨率来找永远找不到。
-			// 当前的 Qt 6.11 仍没有 QScreen::physicalGeometry()，按 devicePixelRatio 换算。
-			const qreal dpr = sc->devicePixelRatio();
-			const QSize px(int(sc->geometry().width() * dpr + 0.5),
-				       int(sc->geometry().height() * dpr + 0.5));
-			// 整串走 locale：冒号全/半角、括号与空格各语言习惯不同（OBS 自己的
-			// Projector.Display 也是本地化的），硬编码会把中文的「：」塞进法语串里。
-			QAction *a = fsProj->addAction(
-				QString::fromUtf8(obs_module_text("SceneAnchor.Menu.ProjectorDisplay"))
-					.arg(i + 1)
-					.arg(label)
-					.arg(px.width())
-					.arg(px.height()));
-			connect(a, &QAction::triggered, this, [project, i] { project(i); });
-		}
-		QAction *shot = menu.addAction(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.Screenshot")));
-		connect(shot, &QAction::triggered, this, [uuid] {
-			obs_source_t *s = obs_get_source_by_uuid(uuid.toUtf8().constData());
-			if (s) {
-				obs_frontend_take_source_screenshot(s);
-				obs_source_release(s);
-			}
-		});
-		menu.addSeparator();
-
-		{
-			// 转场覆盖（灰区：private settings 前端约定 key，README 已声明）
-			QMenu *tm =
-				menu.addMenu(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.TransitionOverride")));
-			obs_source_t *s2 = obs_get_source_by_uuid(uuid.toUtf8().constData());
-			obs_data_t *priv = obs_source_get_private_settings(s2);
-			obs_data_set_default_int(priv, "transition_duration", 300);
-			const QString cur = QString::fromUtf8(obs_data_get_string(priv, "transition"));
-			auto addTr = [tm, uuid, cur, this](const QString &label, const QString &value) {
-				QAction *a = tm->addAction(label);
-				a->setCheckable(true);
-				a->setChecked(value == cur);
-				connect(a, &QAction::triggered, this, [uuid, value] {
-					obs_source_t *s = obs_get_source_by_uuid(uuid.toUtf8().constData());
-					if (!s)
-						return;
-					obs_data_t *p = obs_source_get_private_settings(s);
-					obs_data_set_string(p, "transition", value.toUtf8().constData());
-					obs_data_release(p);
-					obs_source_release(s);
-				});
-			};
-			addTr(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.NoOverride")), QString());
-			struct obs_frontend_source_list tl = {};
-			obs_frontend_get_transitions(&tl);
-			for (size_t i = 0; i < tl.sources.num; i++) {
-				const QString n = QString::fromUtf8(obs_source_get_name(tl.sources.array[i]));
-				addTr(n, n);
-			}
-			obs_frontend_source_list_free(&tl);
-			auto *spin = new QSpinBox(tm);
-			spin->setRange(50, 20000);
-			spin->setSingleStep(50);
-			spin->setSuffix(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.DurationSuffix")));
-			spin->setValue((int)obs_data_get_int(priv, "transition_duration"));
-			connect(spin, &QSpinBox::valueChanged, this, [uuid](int v) {
-				obs_source_t *s = obs_get_source_by_uuid(uuid.toUtf8().constData());
-				if (!s)
-					return;
-				obs_data_t *p = obs_source_get_private_settings(s);
-				obs_data_set_int(p, "transition_duration", v);
-				obs_data_release(p);
-				obs_source_release(s);
-			});
-			auto *wa = new QWidgetAction(tm);
-			// 裸数字框没人知道它是干什么的（实测这一项的文本是空串）。
-			// 包一层「标签 + 框」，标签走 locale。
-			auto *durRow = new QWidget(tm);
-			auto *dl = new QHBoxLayout(durRow);
-			dl->setContentsMargins(8, 2, 8, 2);
-			dl->setSpacing(8);
-			dl->addWidget(new QLabel(
-				QString::fromUtf8(obs_module_text("SceneAnchor.Menu.TransitionDuration")), durRow));
-			dl->addStretch();
-			dl->addWidget(spin);
-			wa->setDefaultWidget(durRow);
-			tm->addSeparator();
-			tm->addAction(wa);
-			obs_data_release(priv);
-			obs_source_release(s2);
-
-			// 多画面显隐（README 声明：多画面开着时延迟生效，无公开刷新入口）
-			QAction *mv =
-				menu.addAction(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.ShowInMultiview")));
-			mv->setCheckable(true);
-			obs_source_t *s3 = obs_get_source_by_uuid(uuid.toUtf8().constData());
-			obs_data_t *priv3 = obs_source_get_private_settings(s3);
-			obs_data_set_default_bool(priv3, "show_in_multiview", true);
-			mv->setChecked(obs_data_get_bool(priv3, "show_in_multiview"));
-			obs_data_release(priv3);
-			obs_source_release(s3);
-			connect(mv, &QAction::triggered, this, [uuid](bool on) {
-				obs_source_t *s = obs_get_source_by_uuid(uuid.toUtf8().constData());
-				if (!s)
-					return;
-				obs_data_t *p = obs_source_get_private_settings(s);
-				obs_data_set_bool(p, "show_in_multiview", on);
-				obs_data_release(p);
-				obs_source_release(s);
-			});
-		}
-		menu.addSeparator();
-		addColorMenu(it);
-	} else if (kind == RowPlan::Folder) {
-		const QString cv = it->data(RoleCanvas).toString();
-		auto currentPath = [folderPath, cv, key = it->data(RoleKey).toString()] { return folderPath(cv, key); };
-		QAction *addSub = menu.addAction(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.AddSubfolder")));
-		addSub->setEnabled(canCreate);
-		if (!canCreate)
-			addSub->setToolTip(createBlockedTip);
-		connect(addSub, &QAction::triggered, this, [this, cv, currentPath] {
-			if (auto p = currentPath())
-				addFolder(cv, *p, INT_MAX);
-		});
-		// 底部 ＋ 按钮在选中文件夹时就是「建到这个文件夹里」，菜单里却没有这条路——
-		// 同一能力两套入口形状，鼠标用户从菜单进不来。补上，走同一个 createSceneInFolder。
-		QAction *addSc = menu.addAction(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.AddSceneHere")));
-		addSc->setEnabled(canCreate);
-		if (!canCreate)
-			addSc->setToolTip(createBlockedTip);
-		connect(addSc, &QAction::triggered, this, [this, b, cv, currentPath] {
-			if (auto p = currentPath(); p && search_->text().isEmpty())
-				b->createSceneInFolder(cv, *p);
-		});
-		// fix round 1 Important：同场景分支，不捕获 pi，按文件夹身份在点击时重新定位。
-		// 键盘手势此前在界面上零可见性：F2 改名实现了但没有任何地方说。用 \t 把键位
-		// 排到菜单右侧那一列——**只显字不注册** QAction 快捷键：注册会抢 OBS 的全局键
-		// （F2 现在是树的内建编辑触发，Esc 是只吃搜索框焦点的 WidgetShortcut）。
-		QAction *ren = menu.addAction(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.Rename")) +
-					      QStringLiteral("\tF2"));
-		connect(ren, &QAction::triggered, this, [this, key = it->data(RoleKey).toString()] {
-			const QModelIndex idx = findRowIndex(key);
-			if (idx.isValid())
-				view_->edit(idx);
-		});
-		// 「解散」与「删除」在最常见的情形（顶层文件夹只装场景）下结果看着一样，
-		// 差别要到有嵌套子文件夹时才显现。菜单项本身说不清，挂 tooltip 说明后果。
-		QAction *diss = menu.addAction(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.Dissolve")));
-		diss->setToolTip(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.DissolveTip")));
-		connect(diss, &QAction::triggered, this, [b, cv, currentPath] {
-			if (auto p = currentPath())
-				b->applyTreeOp(obs_module_text("SceneAnchor.Undo.Dissolve"),
-					       [&] { return b->store.dissolveFolder(cv, *p); });
-		});
-		QAction *rm = menu.addAction(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.RemoveFolder")));
-		rm->setToolTip(QString::fromUtf8(obs_module_text("SceneAnchor.Menu.RemoveFolderTip")));
-		connect(rm, &QAction::triggered, this, [b, cv, currentPath] {
-			if (auto p = currentPath())
-				b->applyTreeOp(obs_module_text("SceneAnchor.Undo.RemoveFolder"),
-					       [&] { return b->store.removeNode(cv, *p); });
-		});
-		menu.addSeparator();
-		addColorMenu(it);
-	} else {
-		// 空白区
-		QAction *addF = menu.addAction(QString::fromUtf8(obs_module_text("SceneAnchor.AddFolder")));
-		addF->setEnabled(canCreate);
-		if (!canCreate)
-			addF->setToolTip(createBlockedTip);
-		connect(addF, &QAction::triggered, btnAddFolder_, &QToolButton::click);
-		QAction *addS = menu.addAction(QString::fromUtf8(obs_module_text("SceneAnchor.AddScene")));
-		addS->setEnabled(canCreate);
-		if (!canCreate)
-			addS->setToolTip(createBlockedTip);
-		connect(addS, &QAction::triggered, btnAddScene_, &QToolButton::click);
-		menu.addSeparator();
-		buildSettingsMenu(menu);
-	}
-	menu.exec(view_->viewport()->mapToGlobal(pos));
-}
-
-// 三个「这个 dock 怎么用」的开关。空白区右键菜单和底部 ⋯ 按钮共用这一份构造：
-// 开关此前只有右键一个入口，而那个入口在界面上没有任何线索，等于没有。
 void TreeDock::buildSettingsMenu(QMenu &menu)
 {
 	auto *b = ObsBridge::get();

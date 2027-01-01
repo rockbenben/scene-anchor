@@ -58,6 +58,21 @@ private slots:
 	void onContextMenu(const QPoint &pos);
 
 private:
+	// 三个布尔选项的配置键，存在 OBS 用户配置的 [SceneAnchor] 段，与 DoubleClick 同处。
+	// 默认全为 true，即加入选项之前的既有行为。
+	// 默认值与键名绑在一起：读取处和菜单勾选处各写一遍默认值时极易分叉——本项目已经犯过一次
+	// （图标默认改成 false 后，菜单那侧仍按 true 取，结果图标关着而菜单显示勾选）。
+	struct Opt {
+		const char *key;
+		bool def;
+	};
+	static constexpr Opt kOptSelectSwitches{"SelectSwitches", true}; // 选中（含方向键）即切换场景
+	static constexpr Opt kOptShowMru{"ShowMru", true};               // 显示最近使用条
+	// 树里的图标（文件夹与场景一起开关，不是只管场景——键名 SceneIcons 是历史包袱，
+	// 不能改，改了已有用户的设置会丢）。默认开，取舍理由见 rebuild 里染色那一段。
+	static constexpr Opt kOptIcons{"SceneIcons", true};
+
+	static void hideMenuIndicator(QToolButton *btn);
 	QStandardItem *itemAtSourceIndex(const QModelIndex &proxyIdx) const; // proxy → source item
 	NodePath pathOfItem(const QStandardItem *it) const;
 	void restoreExpansion();
@@ -99,6 +114,9 @@ private:
 	QHash<QString, QIcon> tintedIcons_; // key: 基础图标 cacheKey + 颜色
 	QToolButton *btnAddScene_ = nullptr, *btnAddFolder_ = nullptr, *btnRemove_ = nullptr;
 	QToolButton *btnSettings_ = nullptr;
+	void bindCollection();
+	QObject *collection_ = nullptr; // 本次集合的信号连接和排队任务共同使用的 Qt 上下文
+	bool resetRows_ = false;
 	bool rebuilding_ = false;
 	quint64 expansionGeneration_ = 0; // 只执行最后一次展开态恢复
 	QTimer clickSwitchTimer_;         // 单击切换等过一个双击间隔，避免吞掉双击动作

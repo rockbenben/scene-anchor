@@ -19,6 +19,28 @@ public:
 	static void create();
 	static void destroy();
 
+	// CHANGING 之后 OBS 仍会保存旧集合。这里只取消延迟任务，不清除待保存的树。
+	void beginCollectionChange()
+	{
+		if (changing_)
+			return;
+		changing_ = true;
+		++generation_;
+		saveTimer_.stop();
+		copyFiltersUuid_.clear();
+		emit collectionChanging();
+	}
+	void finishCollectionChange()
+	{
+		if (changing_) {
+			changing_ = false;
+			emit collectionReady();
+		}
+		emit needsRebuild();
+	}
+	quint64 generation() const { return generation_; }
+	bool changingCollection() const { return changing_; }
+
 	TreeStore store;
 	TreeDock *dock = nullptr;
 
@@ -64,6 +86,8 @@ public:
 	// OBSBasic_Hotkeys.cpp:95-110），插件注册的要自己存取，见 .cpp。
 	bool inOp = false; // 自发操作时挡事件重建
 signals:
+	void collectionChanging();
+	void collectionReady();
 	void needsRebuild();
 	void sceneRenamed(const QString &uuid);
 	void sceneStateChanged();    // program/preview 变化 → 高亮+MRU
@@ -91,6 +115,8 @@ private:
 	void loadHotkeys();
 	static void focusSearchHotkeyCb(void *data, obs_hotkey_id id, obs_hotkey_t *key, bool pressed);
 	obs_hotkey_id focusSearchHotkey_ = OBS_INVALID_HOTKEY_ID;
+	bool changing_ = false;
+	quint64 generation_ = 0;
 	QTimer saveTimer_;
 	QString copyFiltersUuid_; // copyFilters 记的源场景 uuid；空 = 未复制
 	// OBS 33 在发出 EXIT 后立即销毁 frontend callbacks，随后才走 obs_module_unload。

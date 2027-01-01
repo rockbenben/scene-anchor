@@ -18,10 +18,12 @@
 #include <QMimeData>
 #include <QMenu>
 #include <QModelIndex>
+#include <QPointer>
 #include <QRandomGenerator>
 #include <QSortFilterProxyModel>
 #include <QStandardItemModel>
 #include <QStyleHints>
+#include <QSpinBox>
 #include <QThread>
 #include <QToolButton>
 #include <QTreeView>
@@ -119,12 +121,38 @@ static void checkDrag(TreeDock &dock, AnchorModel &model)
 	model.dropMimeData(stale.get(), Qt::MoveAction, -1, 0, {});
 	CHECK(store.toJson() == reordered);
 
+	// 撤销后重新载入的同名同位置文件夹也必须拒绝旧拖拽。
+	std::unique_ptr<QMimeData> previous(model.mimeData({model.index(0, 0)}));
+	CHECK(store.fromJson(reordered));
+	dock.rebuild();
+	model.dropMimeData(previous.get(), Qt::MoveAction, -1, 0, {});
+	CHECK(store.toJson() == reordered);
+
 	// 合法混合多选仍按文档序落入空文件夹。
 	std::unique_ptr<QMimeData> valid(model.mimeData({model.index(3, 0), model.item(0)->child(0)->index()}));
 	model.dropMimeData(valid.get(), Qt::MoveAction, -1, 0, model.index(1, 0));
 	QCoreApplication::processEvents();
 	CHECK(store.findScene(g_canvas, "s1") == NodePath({1, 0}));
 	CHECK(store.findScene(g_canvas, "s3") == NodePath({1, 1}));
+
+	// 把含子项的文件夹拖进兄弟节点，再按 OBS 使用的 JSON 快照顺序撤销、重做。
+	const auto nestedBefore = store.toJson();
+	std::unique_ptr<QMimeData> folder(model.mimeData({model.index(1, 0)}));
+	model.dropMimeData(folder.get(), Qt::MoveAction, 0, 0, model.index(0, 0));
+	QCoreApplication::processEvents();
+	const auto nestedAfter = store.toJson();
+	CHECK(nestedBefore != nestedAfter);
+	CHECK(store.findScene(g_canvas, "s3") == NodePath({0, 0, 1}));
+	for (const auto &snapshot : {nestedBefore, nestedAfter}) {
+		CHECK(store.fromJson(snapshot));
+		emit ObsBridge::get()->needsRebuild();
+		QCoreApplication::processEvents();
+		CHECK(store.toJson() == snapshot);
+		const auto plan = planProjection(store, ObsBridge::get()->liveCanvases(),
+						 QString::fromUtf8(obs_module_text("SceneAnchor.UnfiledHeader")));
+		size_t pos = 0;
+		CHECK(matchesProjection(model.invisibleRootItem(), plan, pos, 0) && pos == plan.size());
+	}
 }
 
 static void replay(TreeDock &dock, AnchorModel &model, int seed, int steps)
@@ -195,6 +223,7 @@ static void testMenus(TreeDock &dock, QTreeView *view)
 		const auto idx = findRow(view, row);
 		CHECK(idx.isValid());
 		bool invoked = false;
+		bool checked = false;
 		QTimer::singleShot(0, &dock, [&] {
 			auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
 			if (!menu)
@@ -202,6 +231,7 @@ static void testMenus(TreeDock &dock, QTreeView *view)
 			for (auto *action : menu->findChildren<QAction *>()) {
 				if (action->text() != QString::fromUtf8(obs_module_text(key)))
 					continue;
+				checked = action->isChecked();
 				duringMenu();
 				action->trigger();
 				invoked = true;
@@ -212,6 +242,7 @@ static void testMenus(TreeDock &dock, QTreeView *view)
 		view->customContextMenuRequested(view->visualRect(idx).center());
 		CHECK(invoked);
 		QCoreApplication::processEvents();
+		return checked;
 	};
 	trigger("Target", "SceneAnchor.Menu.RemoveFolder", [&] {
 		CHECK(store.removeNode(g_canvas, {0}));
@@ -226,6 +257,26 @@ static void testMenus(TreeDock &dock, QTreeView *view)
 	});
 	CHECK(g_log.filter("name=Changed").size() == 1);
 	g_scenes.back().name = "Alpha";
+	// 每次重开菜单都要从 OBS 读回上一次设置，不能只检查 QAction 自身的勾选。
+	CHECK(trigger("Alpha", "SceneAnchor.Menu.ShowInMultiview", [] {}));
+	CHECK(!trigger("Alpha", "SceneAnchor.Menu.ShowInMultiview", [] {}));
+	const auto removed = g_scenes.back();
+	CHECK(trigger("Alpha", "SceneAnchor.Menu.ShowInMultiview", [] { g_scenes.pop_back(); }));
+	g_scenes.push_back(removed);
+	CHECK(trigger("Alpha", "SceneAnchor.Menu.ShowInMultiview", [] {}));
+	CHECK(!trigger("Alpha", "SceneAnchor.Menu.ShowInMultiview", [] {}));
+	CHECK(!trigger("Alpha", "Fade", [] {
+		auto *duration = QApplication::activePopupWidget()->findChild<QSpinBox *>();
+		CHECK(duration && duration->value() == 300);
+		if (duration)
+			duration->setValue(750);
+	}));
+	CHECK(trigger("Alpha", "Fade", [] {
+		auto *duration = QApplication::activePopupWidget()->findChild<QSpinBox *>();
+		CHECK(duration && duration->value() == 750);
+	}));
+	CHECK(!trigger("Alpha", "SceneAnchor.Menu.NoOverride", [] {}));
+	CHECK(trigger("Alpha", "SceneAnchor.Menu.NoOverride", [] {}));
 	store.clear();
 	CHECK(store.insertFolder(g_canvas, {}, 0, "Original"));
 	trigger("Original", "SceneAnchor.Color.Red", [&] {
@@ -238,6 +289,64 @@ static void testMenus(TreeDock &dock, QTreeView *view)
 	CHECK(store.nodeAt(g_canvas, {0})->name == "Sibling" && !store.nodeAt(g_canvas, {1}));
 	trigger("Sibling", "SceneAnchor.Menu.RemoveFolder", [] {});
 	CHECK(!store.nodeAt(g_canvas, {0}));
+
+	// 旧菜单仍持有相同 UUID，切换集合后也不能复制新集合中的同名场景。
+	const auto count = g_scenes.size();
+	trigger("Alpha", "SceneAnchor.Menu.Duplicate", [&] {
+		bridge->beginCollectionChange();
+		bridge->finishCollectionChange();
+	});
+	CHECK(g_scenes.size() == count);
+}
+
+static void checkCollectionSwitch(TreeDock &dock, QTreeView *view, AnchorModel &model)
+{
+	auto *bridge = ObsBridge::get();
+	bridge->store.clear();
+	g_program = "s2";
+	g_dclickMode = "transition";
+	bridge->store.touchMru("s1", 5);
+	dock.rebuild();
+	QCoreApplication::processEvents();
+	const QPersistentModelIndex old = findRow(view, "Alpha");
+	CHECK(old.isValid());
+	QPointer<QToolButton> chip;
+	for (auto *button : dock.findChildren<QToolButton *>())
+		if (button->isVisible() && button->property("uuid").toString() == "s1")
+			chip = button;
+	CHECK(chip);
+	view->clicked(old);
+	bridge->copyFilters("s1");
+	std::unique_ptr<QMimeData> mime(model.mimeData({model.index(model.rowCount() - 1, 0)}));
+	emit bridge->sceneRenamed("s1");
+	emit bridge->needsRebuild();
+	const auto generation = bridge->generation();
+	bridge->beginCollectionChange();
+	bridge->beginCollectionChange(); // CHANGING 和 CLEANUP 属于同一次切换
+	CHECK(bridge->generation() == generation + 1);
+	CHECK(!bridge->hasCopiedFilters());
+	g_scenes.back().name = "Other collection";
+	g_log.clear();
+	QCoreApplication::processEvents();
+	CHECK(!dock.isEnabled() && old.data() == "Alpha");
+	CHECK(g_log.filter("rebuild:").isEmpty());
+	bridge->finishCollectionChange();
+	if (chip)
+		chip->click(); // deleteLater 尚未销毁的旧按钮也不能切换新集合
+	QCoreApplication::processEvents();
+	CHECK(dock.isEnabled() && !old.isValid());
+	CHECK(findRow(view, "Other collection").isValid());
+	const auto before = bridge->store.toJson();
+	model.dropMimeData(mime.get(), Qt::MoveAction, -1, 0, {});
+	CHECK(bridge->store.toJson() == before);
+	QEventLoop loop;
+	QTimer::singleShot(QGuiApplication::styleHints()->mouseDoubleClickInterval() + 100, &loop, &QEventLoop::quit);
+	loop.exec();
+	CHECK(g_program == "s2" && g_log.filter("switch ").isEmpty());
+	g_scenes.back().name = "Alpha";
+	emit bridge->sceneRenamed("s1");
+	QCoreApplication::processEvents();
+	CHECK(findRow(view, "Alpha").isValid());
 }
 
 int main(int argc, char **argv)
@@ -499,8 +608,7 @@ int main(int argc, char **argv)
 	CHECK(!findRow(view, "Alpha").isValid());
 	g_scenes.push_back({"s1", "Alpha"});
 	testMenus(dock, view);
-	bridge->store.clear();
-	dock.rebuild();
+	checkCollectionSwitch(dock, view, *model);
 
 	checkDrag(dock, *model);
 	const bool stress = qEnvironmentVariableIsSet("SA_STRESS");

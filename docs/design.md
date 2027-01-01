@@ -33,6 +33,10 @@ OBS 场景文件夹树 dock。与 DigitOtter/obs_scene_tree_view、TheThirdRail/
 
 **已知限制**：无。副画布场景不再进树，早先那条「副画布场景被外部改名后显示滞后」随之消失——它的根源是 libobs 只为主画布转发 `source_rename`（`obs-canvas.c:371-395`），而现在树里本来就只有主画布场景。
 
+集合切换时，`ObsBridge` 在 CHANGING、CLEANUP 或加载回调第一次到达时更新集合序号。旧集合仍可保存，面板取消未执行的点击、编辑、菜单和同步任务。新集合就绪后重新绑定回调并重建行，即使复制集合复用了场景 UUID，也不会沿用旧行。拖拽数据附带集合序号，仅在同一集合内有效。
+
+`tree_model.cpp` 处理拖放，`tree_view.h` 负责自绘，`scene_menu.cpp` 构建右键菜单，`mru_bar.cpp` 管理最近使用条。OBS 前端约定的设置键集中在 `obs_compat.cpp` 中，无法获取设置时跳过相关菜单。
+
 **已知灰区**（README 声明）：转场覆盖用 `obs_source_get_private_settings` 的 `"transition"`/`"transition_duration"` key，多画面显隐用 `"show_in_multiview"`——API 公开但 key 是前端约定。多画面投影开着时切显隐不能即时刷新（无公开刷新入口），下次重建生效。
 
 ## 3. 架构（6 个翻译单元，约 3200 行含头文件）
@@ -80,7 +84,7 @@ OBS 场景文件夹树 dock。与 DigitOtter/obs_scene_tree_view、TheThirdRail/
 
 **设置分层**：用户偏好 → `obs_frontend_get_user_config()` 的 `[SceneAnchor]` 段；树/颜色/展开态/MRU 列表 → 集合 modules 数据。
 
-目前的偏好项（键名与默认值成对定义在 `tree_dock.cpp` 的 `Opt` 常量里，读取处与菜单勾选处取同一份，避免两边各写一遍默认值而分叉）：
+目前的偏好项（键名与默认值成对定义在 `tree_dock.h` 的 `Opt` 常量里，读取处与菜单勾选处取同一份，避免两边各写一遍默认值而分叉）：
 
 | 键 | 默认 | 含义 |
 |---|---|---|

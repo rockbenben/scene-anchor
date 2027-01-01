@@ -96,7 +96,8 @@ ObsBridge::~ObsBridge()
 
 void ObsBridge::markDirty()
 {
-	saveTimer_.start();
+	if (!changing_)
+		saveTimer_.start();
 }
 
 void ObsBridge::frontendSaveLoad(obs_data_t *save_data, bool saving, void *ptr)
@@ -120,6 +121,7 @@ void ObsBridge::frontendSaveLoad(obs_data_t *save_data, bool saving, void *ptr)
 		// 卸载时还会再存一次，两处都便宜。
 		b->saveHotkeys();
 	} else {
+		b->beginCollectionChange();
 		const char *json = obs_data_get_string(save_data, "scene_anchor");
 		if (json && *json)
 			b->store.fromJson(QString::fromUtf8(json));
@@ -143,11 +145,14 @@ void ObsBridge::frontendEvent(enum obs_frontend_event event, void *ptr)
 		[[fallthrough]];
 	case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED:
 		pruneToLive(b);
-		emit b->needsRebuild();
+		b->finishCollectionChange();
+		break;
+	case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGING:
+		b->beginCollectionChange();
 		break;
 	case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CLEANUP:
+		b->beginCollectionChange();
 		b->store.clear();
-		emit b->needsRebuild();
 		break;
 	case OBS_FRONTEND_EVENT_SCENE_LIST_CHANGED:
 		if (!b->inOp)
@@ -520,6 +525,7 @@ static QString uniqueSceneName(const QString &base)
 void ObsBridge::createSceneInFolder(const QString &canvas, const NodePath &folder)
 {
 	// 输入框会启动嵌套事件循环，返回后原路径可能已经属于另一个文件夹。
+	const auto generation = generation_;
 	const auto *target = store.nodeAt(canvas, folder);
 	const QString folderId = target ? target->folderId : QString();
 	bool ok = false;
@@ -528,7 +534,7 @@ void ObsBridge::createSceneInFolder(const QString &canvas, const NodePath &folde
 						      QString::fromUtf8(obs_module_text("SceneAnchor.SceneName")),
 						      QLineEdit::Normal,
 						      QString::fromUtf8(obs_module_text("SceneAnchor.NewScene")), &ok);
-	if (!ok || entered.trimmed().isEmpty())
+	if (generation != generation_ || !ok || entered.trimmed().isEmpty())
 		return;
 	if (!folder.empty()) {
 		const auto *current = store.nodeAt(canvas, folder);
